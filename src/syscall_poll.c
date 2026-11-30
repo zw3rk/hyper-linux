@@ -127,7 +127,7 @@ int64_t sys_ppoll(guest_t *g, uint64_t fds_gva, uint32_t nfds,
 
     /* Translate guest FDs to host FDs.
      * Linux: gfd < 0 is ignored; gfd >= 0 but not open → POLLNVAL. */
-    struct pollfd host_fds[256];
+    struct pollfd host_fds[257];
     int nval_count = 0;
     int ready_now_count = 0;   /* open fds with no host alias: always ready */
     for (uint32_t i = 0; i < nfds; i++) {
@@ -218,7 +218,7 @@ int64_t sys_ppoll(guest_t *g, uint64_t fds_gva, uint32_t nfds,
      * interrupt threads blocked in host poll(). With a solid wake path,
      * use true infinite host timeout (-1). */
     int added_wakeup = 0;
-    if (timeout_ms < 0 && wakeup_pipe_rd >= 0 && nfds < 256) {
+    if (wakeup_pipe_rd >= 0) {
         host_fds[nfds].fd = wakeup_pipe_rd;
         host_fds[nfds].events = POLLIN;
         host_fds[nfds].revents = 0;
@@ -243,9 +243,35 @@ int64_t sys_ppoll(guest_t *g, uint64_t fds_gva, uint32_t nfds,
      * internal retry: hl delivers pending signals when a syscall returns to
      * the guest, so looping here swallowed directed signals entirely. */
     int pure_wake = 0;
+    int retry_wake;
+    struct timespec deadline = {0};
+    if (host_timeout > 0) {
+        clock_gettime(CLOCK_MONOTONIC, &deadline);
+        deadline.tv_sec += host_timeout / 1000;
+        deadline.tv_nsec += (host_timeout % 1000) * 1000000L;
+        if (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_sec++;
+            deadline.tv_nsec -= 1000000000L;
+        }
+    }
     if (added_wakeup) atomic_fetch_add(&poll_waiters, 1);
     do {
+        retry_wake = 0;
+        if (!force_immediate && signal_interrupt_pending()) {
+            ret = -1;
+            errno = EINTR;
+            break;
+        }
         ret = poll(host_fds, nfds + added_wakeup, host_timeout);
+        int wait_errno = errno;
+        if (timeout_ms > 0 && !force_immediate) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            int64_t remaining = (deadline.tv_sec - now.tv_sec) * 1000000000LL +
+                                deadline.tv_nsec - now.tv_nsec;
+            host_timeout = remaining > 0 ? (int)((remaining + 999999) / 1000000) : 0;
+        }
+        errno = wait_errno;
 
         /* Check for exit_group / futex_interrupt after waking */
         if (atomic_load(&exit_group_requested) ||
@@ -270,23 +296,32 @@ int64_t sys_ppoll(guest_t *g, uint64_t fds_gva, uint32_t nfds,
              * fall through to the writeback so those results reach the guest
              * instead of being swallowed as a spurious EINTR. */
             --ret;
-            if (ret == 0 && !force_immediate) { pure_wake = 1; break; }
+            if (ret == 0 && !force_immediate) {
+                if (signal_interrupt_pending()) {
+                    pure_wake = 1;
+                    break;
+                }
+                retry_wake = timeout_ms < 0 || host_timeout > 0;
+            }
         }
 
         /* Only retry a sliced infinite wait that has no wake pipe. */
-    } while (ret == 0 && timeout_ms < 0 && !added_wakeup && !force_immediate);
+    } while ((ret == 0 && timeout_ms < 0 && !added_wakeup && !force_immediate) ||
+             retry_wake ||
+             (ret < 0 && errno == EINTR && !signal_interrupt_pending() &&
+              !atomic_load(&exit_group_requested)));
 
     int saved_errno = errno;
     if (added_wakeup) atomic_fetch_sub(&poll_waiters, 1);
 
     if (pure_wake) {
-        if (mask_installed) signal_restore_blocked(saved_mask);
+        if (mask_installed) signal_finish_wait_mask(saved_mask, 1);
         return -LINUX_EINTR;
     }
 
     /* Restore original signal mask */
     if (mask_installed)
-        signal_restore_blocked(saved_mask);
+        signal_finish_wait_mask(saved_mask, ret < 0 && saved_errno == EINTR);
 
     if (ret < 0) { errno = saved_errno; return linux_errno(); }
 
@@ -433,7 +468,7 @@ int64_t sys_pselect6(guest_t *g, int nfds, uint64_t readfds_gva,
     /* For indefinite selects, add the wakeup pipe and wait forever on
      * the host (interrupted by wake pipe / exit_group). */
     int added_wakeup = 0;
-    if (!has_timeout && wakeup_pipe_rd >= 0) {
+    if (wakeup_pipe_rd >= 0) {
         FD_SET(wakeup_pipe_rd, &read_set);
         if (wakeup_pipe_rd > max_host_fd) max_host_fd = wakeup_pipe_rd;
         added_wakeup = 1;
@@ -456,7 +491,10 @@ int64_t sys_pselect6(guest_t *g, int nfds, uint64_t readfds_gva,
     int ret;
     int pure_wake = 0;   /* see the note in sys_ppoll */
     int first_pass = 1;
+    int retry_wake;
+    struct timespec started;
     do {
+        retry_wake = 0;
         if (!first_pass) {
             read_set   = saved_read;
             write_set  = saved_write;
@@ -475,12 +513,36 @@ int64_t sys_pselect6(guest_t *g, int nfds, uint64_t readfds_gva,
         else
             pts = &poll_ts;
 
+        if (always_count == 0 && signal_interrupt_pending()) {
+            ret = -1;
+            errno = EINTR;
+            break;
+        }
+        if (has_timeout)
+            clock_gettime(CLOCK_MONOTONIC, &started);
         ret = pselect(max_host_fd + 1,
                       (readfds_gva || added_wakeup) ? &read_set : NULL,
                       writefds_gva ? &write_set : NULL,
                       exceptfds_gva ? &except_set : NULL,
                       pts, NULL);
+        int wait_errno = errno;
 
+        if (has_timeout) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            time_t sec = now.tv_sec - started.tv_sec;
+            long nsec = now.tv_nsec - started.tv_nsec;
+            if (nsec < 0) { sec--; nsec += 1000000000L; }
+            if (sec > ts.tv_sec || (sec == ts.tv_sec && nsec >= ts.tv_nsec)) {
+                ts.tv_sec = 0;
+                ts.tv_nsec = 0;
+            } else {
+                ts.tv_sec -= sec;
+                ts.tv_nsec -= nsec;
+                if (ts.tv_nsec < 0) { ts.tv_sec--; ts.tv_nsec += 1000000000L; }
+            }
+        }
+        errno = wait_errno;
         if (atomic_load(&exit_group_requested) ||
             futex_interrupt_epoch() != irq_epoch) {
             ret = -1;
@@ -500,21 +562,30 @@ int64_t sys_pselect6(guest_t *g, int nfds, uint64_t readfds_gva,
              * through to the set writeback (which reports ret + always_count)
              * rather than swallowing it as EINTR. */
             --ret;
-            if (ret == 0 && always_count == 0) { pure_wake = 1; break; }
+            if (ret == 0 && always_count == 0) {
+                if (signal_interrupt_pending()) {
+                    pure_wake = 1;
+                    break;
+                }
+                retry_wake = !has_timeout || ts.tv_sec || ts.tv_nsec;
+            }
         }
-    } while (ret == 0 && !has_timeout && !added_wakeup && always_count == 0);
+    } while ((ret == 0 && !has_timeout && !added_wakeup && always_count == 0) ||
+             retry_wake ||
+             (ret < 0 && errno == EINTR && !signal_interrupt_pending() &&
+              !atomic_load(&exit_group_requested)));
 
     int save_errno = errno;
     if (added_wakeup) atomic_fetch_sub(&poll_waiters, 1);
 
     if (pure_wake) {
-        if (mask_applied) signal_restore_blocked(saved_blocked);
+        if (mask_applied) signal_finish_wait_mask(saved_blocked, 1);
         return -LINUX_EINTR;
     }
 
     /* Restore original signal mask */
     if (mask_applied)
-        signal_restore_blocked(saved_blocked);
+        signal_finish_wait_mask(saved_blocked, ret < 0 && save_errno == EINTR);
 
     if (ret < 0) { errno = save_errno; return linux_errno(); }
 

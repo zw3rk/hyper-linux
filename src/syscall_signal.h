@@ -102,7 +102,8 @@ typedef struct {
     /* Union payload — we only populate kill fields */
     int32_t si_pid;
     int32_t si_uid;
-    uint8_t _pad[128 - 24];  /* Pad to 128 bytes total */
+    int32_t si_status;
+    uint8_t _pad[128 - 28];  /* Pad to 128 bytes total */
 } linux_siginfo_t;
 
 /* si_code values */
@@ -205,6 +206,7 @@ void signal_reset_for_exec(void);
 /* Queue a process-directed signal (kill(2), internal SIGPIPE/SIGALRM, …).
  * Any thread that does not block the signal may run the handler. */
 void signal_queue(int signum);
+void signal_queue_child(int64_t guest_pid, int code, int status);
 
 /* Queue a thread-directed signal (tkill(2) / tgkill(2)).
  *
@@ -233,6 +235,7 @@ void signal_consume(int signum);
 
 /* Check if any unblocked signal is pending. */
 int signal_pending(void);
+int signal_interrupt_pending(void);
 
 /* Deliver the highest-priority pending unblocked signal to the guest.
  * Builds an rt_sigframe on the guest stack and redirects vCPU to handler.
@@ -276,6 +279,7 @@ void signal_set_state(const signal_state_t *state);
 uint64_t signal_save_blocked(void);
 void signal_set_blocked(uint64_t mask);
 void signal_restore_blocked(uint64_t saved);
+void signal_finish_wait_mask(uint64_t saved, int interrupted);
 
 /* Get default disposition for a signal. */
 sig_disposition_t signal_default_disposition(int signum);

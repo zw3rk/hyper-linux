@@ -40,6 +40,8 @@ static signal_state_t sig_state;
  * Both are guarded by sig_lock. */
 static int64_t sig_target_tid[LINUX_NSIG + 1];
 static int32_t sig_si_code[LINUX_NSIG + 1];
+static int32_t sig_si_pid[LINUX_NSIG + 1];
+static int32_t sig_si_status[LINUX_NSIG + 1];
 
 /* ---------- Per-thread pending fault info ----------
  * When a synchronous fault (BRK, segfault, etc.) needs to deliver a signal,
@@ -190,7 +192,8 @@ void signal_queue(int signum) {
     signal_queue_directed(signum, 0, LINUX_SI_USER);
 }
 
-void signal_queue_directed(int signum, int64_t target_tid, int si_code) {
+static void signal_queue_info(int signum, int64_t target_tid, int si_code,
+                              int32_t pid, int32_t status) {
     if (signum < 1 || signum > LINUX_NSIG) return;
     pthread_mutex_lock(&sig_lock);
     int was_pending = (sig_state.pending & sig_bit(signum)) != 0;
@@ -208,6 +211,8 @@ void signal_queue_directed(int signum, int64_t target_tid, int si_code) {
     if (!was_pending) {
         sig_target_tid[signum] = target_tid;
         sig_si_code[signum] = si_code;
+        sig_si_pid[signum] = pid;
+        sig_si_status[signum] = status;
     } else if (sig_target_tid[signum] != target_tid) {
         sig_target_tid[signum] = 0;
         /* Deliberately keep the already-pending instance's si_code. There is
@@ -236,6 +241,14 @@ void signal_queue_directed(int signum, int64_t target_tid, int si_code) {
      * waiting indefinitely returns and reaches its delivery point. Without
      * this a directed signal to such a thread is never observed. */
     wakeup_pipe_signal();
+}
+
+void signal_queue_directed(int signum, int64_t target_tid, int si_code) {
+    signal_queue_info(signum, target_tid, si_code, (int32_t)proc_get_pid(), 0);
+}
+
+void signal_queue_child(int64_t guest_pid, int code, int status) {
+    signal_queue_info(LINUX_SIGCHLD, 0, code, (int32_t)guest_pid, status);
 }
 
 void signal_set_fault_info(int si_code, uint64_t addr, uint64_t esr) {
@@ -292,6 +305,29 @@ int signal_pending(void) {
     return result;
 }
 
+static int interrupt_pending_locked(void) {
+    uint64_t pending = deliverable_here_locked();
+    while (pending) {
+        int sig = __builtin_ctzll(pending) + 1;
+        pending &= pending - 1;
+        uint64_t handler = sig_state.actions[sig - 1].sa_handler;
+        if (handler == LINUX_SIG_IGN)
+            continue;
+        if (handler == LINUX_SIG_DFL &&
+            signal_default_disposition(sig) == SIG_DISP_IGN)
+            continue;
+        return 1;
+    }
+    return 0;
+}
+
+int signal_interrupt_pending(void) {
+    pthread_mutex_lock(&sig_lock);
+    int result = interrupt_pending_locked();
+    pthread_mutex_unlock(&sig_lock);
+    return result;
+}
+
 const signal_state_t *signal_get_state(void) {
     /* Populate IPC-serializable fields from per-thread state under the
      * lock to avoid data races with concurrent sigaction calls.
@@ -343,6 +379,19 @@ void signal_set_blocked(uint64_t mask) {
 void signal_restore_blocked(uint64_t saved) {
     uint64_t unmaskable = sig_bit(LINUX_SIGKILL) | sig_bit(LINUX_SIGSTOP);
     pthread_mutex_lock(&sig_lock);
+    *thread_blocked_ptr() = saved & ~unmaskable;
+    pthread_mutex_unlock(&sig_lock);
+}
+
+void signal_finish_wait_mask(uint64_t saved, int interrupted) {
+    pthread_mutex_lock(&sig_lock);
+    if (interrupted && interrupt_pending_locked()) {
+        *thread_saved_blocked_ptr() = saved;
+        *thread_saved_valid_ptr() = 1;
+        pthread_mutex_unlock(&sig_lock);
+        return;
+    }
+    uint64_t unmaskable = sig_bit(LINUX_SIGKILL) | sig_bit(LINUX_SIGSTOP);
     *thread_blocked_ptr() = saved & ~unmaskable;
     pthread_mutex_unlock(&sig_lock);
 }
@@ -776,6 +825,7 @@ int signal_deliver(hv_vcpu_t vcpu, guest_t *g, int *exit_code) {
     uint64_t *blocked = thread_blocked_ptr();
     uint64_t *saved_ptr = thread_saved_blocked_ptr();
     int *valid_ptr = thread_saved_valid_ptr();
+again: ;
     uint64_t deliverable = deliverable_here_locked();
     if (deliverable == 0) {
         pthread_mutex_unlock(&sig_lock);
@@ -800,6 +850,8 @@ int signal_deliver(hv_vcpu_t vcpu, guest_t *g, int *exit_code) {
     /* si_code travels with the pending instance; clear the routing state
      * once the last instance is dequeued. */
     int delivered_si_code = sig_si_code[signum];
+    int32_t delivered_si_pid = sig_si_pid[signum];
+    int32_t delivered_si_status = sig_si_status[signum];
     if ((sig_state.pending & sig_bit(signum)) == 0) {
         sig_target_tid[signum] = 0;
         sig_si_code[signum] = LINUX_SI_USER;
@@ -813,8 +865,7 @@ int signal_deliver(hv_vcpu_t vcpu, guest_t *g, int *exit_code) {
         /* Ignored — discard signal. Clear any stale fault info so it
          * doesn't leak into a later signal delivery. */
         pending_fault.valid = 0;
-        pthread_mutex_unlock(&sig_lock);
-        return 0;
+        goto again;
     }
 
     if (act->sa_handler == LINUX_SIG_DFL) {
@@ -829,6 +880,7 @@ int signal_deliver(hv_vcpu_t vcpu, guest_t *g, int *exit_code) {
             *exit_code = proc_request_exit_group(*exit_code);
             return -1;  /* Terminate */
         case SIG_DISP_IGN:
+            goto again;
         case SIG_DISP_CONT:
         case SIG_DISP_STOP:
             pthread_mutex_unlock(&sig_lock);
@@ -840,13 +892,20 @@ int signal_deliver(hv_vcpu_t vcpu, guest_t *g, int *exit_code) {
 
     /* 1. Save current vCPU state */
     uint64_t saved_regs[31];
-    uint64_t saved_sp, saved_pc, saved_pstate;
+    uint64_t saved_sp, saved_pc, saved_pstate, host_cpsr;
 
     for (int i = 0; i < 31; i++)
         hv_vcpu_get_reg(vcpu, HV_REG_X0 + i, &saved_regs[i]);
     hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SP_EL0, &saved_sp);
-    hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, &saved_pc);
-    hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1, &saved_pstate);
+    hv_vcpu_get_reg(vcpu, HV_REG_CPSR, &host_cpsr);
+    int from_el0 = (host_cpsr & 0xf) == 0;
+    if (from_el0) {
+        hv_vcpu_get_reg(vcpu, HV_REG_PC, &saved_pc);
+        saved_pstate = host_cpsr;
+    } else {
+        hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, &saved_pc);
+        hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1, &saved_pstate);
+    }
 
     /* 2. Build the rt_sigframe */
     linux_rt_sigframe_t frame;
@@ -867,7 +926,9 @@ int signal_deliver(hv_vcpu_t vcpu, guest_t *g, int *exit_code) {
          * both return early unless si_code matches, so getting this wrong
          * deadlocks setuid()/pthread_cancel() in the caller. */
         frame.info.si_code = delivered_si_code;
-        frame.info.si_pid = (int32_t)proc_get_pid();
+        frame.info.si_pid = delivered_si_pid;
+        if (signum == LINUX_SIGCHLD && delivered_si_code > 0)
+            frame.info.si_status = delivered_si_status;
     }
 
     /* ucontext */
@@ -948,9 +1009,13 @@ int signal_deliver(hv_vcpu_t vcpu, guest_t *g, int *exit_code) {
 
     /* 4. Redirect vCPU to signal handler */
     hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SP_EL0, frame_sp);
-    hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, act->sa_handler);
-    /* SPSR_EL1: EL0t (user mode) */
-    hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1, 0);
+    if (from_el0) {
+        hv_vcpu_set_reg(vcpu, HV_REG_PC, act->sa_handler);
+        hv_vcpu_set_reg(vcpu, HV_REG_CPSR, 0);
+    } else {
+        hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, act->sa_handler);
+        hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1, 0);
+    }
 
     /* X0 = signal number */
     hv_vcpu_set_reg(vcpu, HV_REG_X0, (uint64_t)signum);

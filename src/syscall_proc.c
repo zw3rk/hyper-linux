@@ -72,6 +72,122 @@ static _Atomic uint64_t sysreg_write_count = 0;  /* EC=0x18 Dir=0 (DC CVAU, IC I
 static proc_entry_t proc_table[PROC_TABLE_SIZE];
 static pthread_mutex_t pid_lock = PTHREAD_MUTEX_INITIALIZER; /* Lock order: 6 */
 static pthread_cond_t  pid_cond = PTHREAD_COND_INITIALIZER;  /* Signaled on child exit */
+static uint64_t pid_generation;
+static int child_notify_pipe[2] = {-1, -1};
+
+static void child_notify_handler(int sig) {
+    (void)sig;
+    int saved = errno;
+    char byte = 1;
+    (void)write(child_notify_pipe[1], &byte, 1);
+    errno = saved;
+}
+
+static void child_notify_scan(void) {
+    int notify = 0, code = 0, status = 0;
+    int64_t guest_child = 0;
+    pthread_mutex_lock(&pid_lock);
+    pid_generation++;
+    pthread_cond_broadcast(&pid_cond);
+    for (int i = 0; i < PROC_TABLE_SIZE; i++) {
+        proc_entry_t *entry = &proc_table[i];
+        if (!entry->active || entry->exited || entry->exit_notified)
+            continue;
+        siginfo_t info = {0};
+        int rc = waitid(P_PID, (id_t)entry->host_pid, &info,
+                        WEXITED | WNOHANG | WNOWAIT);
+        if (rc < 0 && errno == EINTR) {
+            child_notify_handler(SIGCHLD);
+        } else if (rc < 0 && errno != ECHILD) {
+            perror("hl: child notification waitid");
+            abort();
+        } else if (rc == 0 && info.si_pid) {
+            entry->exit_notified = 1;
+            if (!notify) {
+                guest_child = entry->guest_pid;
+                code = info.si_code;
+                status = info.si_status;
+                notify = 1;
+            }
+        }
+    }
+    pthread_mutex_unlock(&pid_lock);
+    if (notify)
+        signal_queue_child(guest_child, code, status);
+}
+
+static void child_signal_reaped(int64_t guest_child, int status) {
+    if (WIFEXITED(status))
+        signal_queue_child(guest_child, 1, WEXITSTATUS(status));
+    else if (WIFSIGNALED(status))
+        signal_queue_child(guest_child, WCOREDUMP(status) ? 3 : 2,
+                           WTERMSIG(status));
+}
+
+static void *child_notify_main(void *unused) {
+    (void)unused;
+    sigset_t child_mask;
+    sigemptyset(&child_mask);
+    sigaddset(&child_mask, SIGCHLD);
+    int err = pthread_sigmask(SIG_UNBLOCK, &child_mask, NULL);
+    if (err) {
+        fprintf(stderr, "hl: cannot unblock child notifier: %s\n", strerror(err));
+        abort();
+    }
+    char bytes[128];
+    for (;;) {
+        ssize_t n = read(child_notify_pipe[0], bytes, sizeof(bytes));
+        if (n > 0) {
+            child_notify_scan();
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            fprintf(stderr, "hl: child notification pipe failed: %s\n",
+                    n == 0 ? "unexpected EOF" : strerror(errno));
+            abort();
+        }
+    }
+    return NULL;
+}
+
+static int child_notify_init(void) {
+    struct sigaction old;
+    if (sigaction(SIGCHLD, NULL, &old) < 0)
+        return -1;
+    if (old.sa_handler != SIG_DFL && old.sa_handler != SIG_IGN) {
+        errno = EBUSY;
+        return -1;
+    }
+    if (pipe(child_notify_pipe) < 0)
+        return -1;
+    if (fcntl(child_notify_pipe[0], F_SETFD, FD_CLOEXEC) < 0 ||
+        fcntl(child_notify_pipe[1], F_SETFD, FD_CLOEXEC) < 0 ||
+        fcntl(child_notify_pipe[1], F_SETFL, O_NONBLOCK) < 0)
+        goto fail;
+    struct sigaction action = {0};
+    action.sa_handler = child_notify_handler;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_NOCLDSTOP | SA_RESTART;
+    if (sigaction(SIGCHLD, &action, NULL) < 0)
+        goto fail;
+    pthread_t thread;
+    int err = pthread_create(&thread, NULL, child_notify_main, NULL);
+    if (err) {
+        sigaction(SIGCHLD, &old, NULL);
+        errno = err;
+        goto fail;
+    }
+    pthread_detach(thread);
+    return 0;
+fail: {
+    int saved = errno;
+    close(child_notify_pipe[0]);
+    close(child_notify_pipe[1]);
+    child_notify_pipe[0] = child_notify_pipe[1] = -1;
+    errno = saved;
+    return -1;
+}
+}
 
 #define PROC_REGISTRY_SIZE 512
 typedef struct {
@@ -408,6 +524,10 @@ int proc_init(void) {
     memset(proc_table, 0, sizeof(proc_table));
     thread_init();
     futex_init();
+    if (child_notify_init() < 0) {
+        perror("hl: child notification initialization");
+        return -1;
+    }
     return 0;
 }
 
@@ -572,7 +692,9 @@ int proc_register_child(pid_t host_pid, int64_t guest_pid_val) {
             proc_table[i].guest_pid = guest_pid_val;
             proc_table[i].exited = 0;
             proc_table[i].exit_status = 0;
+            proc_table[i].exit_notified = 0;
             pthread_mutex_unlock(&pid_lock);
+            child_notify_handler(SIGCHLD);
             return 0;
         }
     }
@@ -586,7 +708,9 @@ int proc_register_child(pid_t host_pid, int64_t guest_pid_val) {
                 proc_table[i].guest_pid = guest_pid_val;
                 proc_table[i].exited = 0;
                 proc_table[i].exit_status = 0;
+                proc_table[i].exit_notified = 0;
                 pthread_mutex_unlock(&pid_lock);
+                child_notify_handler(SIGCHLD);
                 return 0;
             }
         }
@@ -604,6 +728,7 @@ void proc_mark_child_exited(pid_t host_pid, int status) {
         if (proc_table[i].active && proc_table[i].host_pid == host_pid) {
             proc_table[i].exited = 1;
             proc_table[i].exit_status = status;
+            pid_generation++;
             pthread_cond_broadcast(&pid_cond);
             pthread_mutex_unlock(&pid_lock);
             return;
@@ -794,6 +919,7 @@ int64_t sys_wait4(guest_t *g, int pid, uint64_t status_gva,
          * blocking (no WNOHANG) and no child is ready, sleep briefly
          * and retry — this gives correct "wait for any" semantics. */
         for (;;) {
+            uint64_t generation = pid_generation;
             int found_any_child = 0;
             for (int i = 0; i < PROC_TABLE_SIZE; i++) {
                 if (!proc_table[i].active)
@@ -847,10 +973,15 @@ int64_t sys_wait4(guest_t *g, int pid, uint64_t status_gva,
                         return -LINUX_EFAULT;
                     }
                     pthread_mutex_lock(&pid_lock);
+                    int notify = 0;
                     if (proc_table[slot].active &&
-                        proc_table[slot].host_pid == host_pid)
+                        proc_table[slot].host_pid == host_pid) {
+                        notify = !proc_table[slot].exit_notified;
                         proc_table[slot].active = 0;
+                    }
                     pthread_mutex_unlock(&pid_lock);
+                    if (notify)
+                        child_signal_reaped(gpid, status);
                     return gpid;
                 }
                 /* ret == 0 (not exited) or ret < 0 (error): try next */
@@ -866,19 +997,16 @@ int64_t sys_wait4(guest_t *g, int pid, uint64_t status_gva,
                 return 0;
             }
 
-            /* Blocking mode: no child exited yet.  Wait on condvar for
-             * a child exit notification (signaled by proc_mark_child_exited).
-             * Use timedwait with 100ms timeout as a safety net — the condvar
-             * handles normal exits, the timeout catches edge cases where
-             * the host wait4 detects exit before proc_mark_child_exited. */
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_nsec += 100000000; /* 100ms */
-            if (ts.tv_nsec >= 1000000000) {
-                ts.tv_sec++;
-                ts.tv_nsec -= 1000000000;
+            if (generation == pid_generation) {
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_nsec += 100000000;
+                if (ts.tv_nsec >= 1000000000) {
+                    ts.tv_sec++;
+                    ts.tv_nsec -= 1000000000;
+                }
+                pthread_cond_timedwait(&pid_cond, &pid_lock, &ts);
             }
-            pthread_cond_timedwait(&pid_cond, &pid_lock, &ts);
         }
     }
 
@@ -932,12 +1060,15 @@ int64_t sys_wait4(guest_t *g, int pid, uint64_t status_gva,
                 }
                 pthread_mutex_lock(&pid_lock);
                 /* Re-validate slot: another thread may have reaped it */
+                int notify = 0;
                 if (proc_table[slot].active &&
-                    proc_table[slot].host_pid == host_pid)
+                    proc_table[slot].host_pid == host_pid) {
+                    notify = !proc_table[slot].exit_notified;
                     proc_table[slot].active = 0;
+                }
                 pthread_mutex_unlock(&pid_lock);
-                /* Queue SIGCHLD for parent process */
-                signal_queue(LINUX_SIGCHLD);
+                if (notify)
+                    child_signal_reaped(gpid, status);
                 return gpid;
             } else if (ret == 0) {
                 return 0; /* WNOHANG */
@@ -997,6 +1128,7 @@ int64_t sys_waitid(guest_t *g, int idtype, int64_t id,
      * caller requested blocking. */
     pthread_mutex_lock(&pid_lock);
     for (;;) {
+        uint64_t generation = pid_generation;
         int found_any = 0;
 
         for (int i = 0; i < PROC_TABLE_SIZE; i++) {
@@ -1065,14 +1197,21 @@ int64_t sys_waitid(guest_t *g, int idtype, int64_t id,
                 }
             }
 
-            /* Don't remove from table if WNOWAIT is set.
-             * Re-validate slot after re-locking (another thread may have
-             * reused it while we released the lock for waitpid). */
-            if (!(options & LINUX_WNOWAIT) &&
-                proc_table[i].active && proc_table[i].host_pid == ret)
-                proc_table[i].active = 0;
+            int notify = 0;
+            if (proc_table[i].active && proc_table[i].host_pid == ret) {
+                notify = !proc_table[i].exit_notified;
+                proc_table[i].exit_notified = 1;
+                if (options & LINUX_WNOWAIT) {
+                    proc_table[i].exited = 1;
+                    proc_table[i].exit_status = status;
+                } else {
+                    proc_table[i].active = 0;
+                }
+            }
 
             pthread_mutex_unlock(&pid_lock);
+            if (notify)
+                child_signal_reaped(gpid32, status);
             return 0; /* waitid returns 0 on success */
         }
 
@@ -1100,7 +1239,8 @@ int64_t sys_waitid(guest_t *g, int idtype, int64_t id,
             ts.tv_sec++;
             ts.tv_nsec -= 1000000000;
         }
-        pthread_cond_timedwait(&pid_cond, &pid_lock, &ts);
+        if (generation == pid_generation)
+            pthread_cond_timedwait(&pid_cond, &pid_lock, &ts);
     }
 }
 
@@ -2004,9 +2144,13 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
              * resume the vCPU. This enables alarm()/SIGALRM delivery
              * and tgkill-based signals in compute-bound loops. */
             if (signal_pending()) {
-                int sig_ret = signal_deliver(vcpu, g, &exit_code);
-                if (sig_ret < 0)
-                    running = 0;
+                uint64_t cpsr;
+                hv_vcpu_get_reg(vcpu, HV_REG_CPSR, &cpsr);
+                if ((cpsr & 0xf) == 0) {
+                    int sig_ret = signal_deliver(vcpu, g, &exit_code);
+                    if (sig_ret < 0)
+                        running = 0;
+                }
                 /* sig_ret >= 0: signal delivered or nothing pending,
                  * loop back and resume vCPU execution */
                 continue;

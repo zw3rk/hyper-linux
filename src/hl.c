@@ -55,6 +55,15 @@
 /* ---------- Main ---------- */
 
 int main(int argc, char **argv) {
+    sigset_t child_mask;
+    sigemptyset(&child_mask);
+    sigaddset(&child_mask, SIGCHLD);
+    int sigerr = pthread_sigmask(SIG_BLOCK, &child_mask, NULL);
+    if (sigerr) {
+        fprintf(stderr, "hl: cannot block host SIGCHLD: %s\n", strerror(sigerr));
+        return 1;
+    }
+
     /* Ignore host SIGPIPE. The guest's SIGPIPE is emulated: write()/send()
      * handlers translate EPIPE into signal_queue(LINUX_SIGPIPE). Without
      * this, the host write() inside those handlers is killed by SIGPIPE

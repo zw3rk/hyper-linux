@@ -95,6 +95,7 @@ typedef struct {
     int64_t guest_pid;  /* Guest-visible PID assigned to child */
     int     exited;     /* 1 if child has exited */
     int     exit_status;/* wait status (as returned by waitpid) */
+    int     exit_notified;
 } proc_entry_t;
 
 /* Register a child process in the process table.
