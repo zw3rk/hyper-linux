@@ -2420,15 +2420,9 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
         /* Write result back to X0 */
         hv_vcpu_set_reg(vcpu, HV_REG_X0, (uint64_t)result);
 
-        /* Signal the shim to flush TLB if page tables were modified.
-         * X8 is the syscall number register — Linux ABI marks it as
-         * clobbered, so reusing it for TLBI signalling is safe. */
-        if (g->need_tlbi) {
-            hv_vcpu_set_reg(vcpu, HV_REG_X8, 1);
-            g->need_tlbi = 0;
-        } else {
-            hv_vcpu_set_reg(vcpu, HV_REG_X8, 0);
-        }
+        /* Signal the shim without clobbering guest registers. */
+        hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_TPIDR_EL1, g->need_tlbi ? 1 : 0);
+        g->need_tlbi = 0;
     }
 
     return should_exit;

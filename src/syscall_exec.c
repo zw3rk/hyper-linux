@@ -678,11 +678,8 @@ int64_t sys_execve(hv_vcpu_t vcpu, guest_t *g,
         hv_vcpu_set_reg(vcpu, HV_REG_X0 + i, 0);
     }
 
-    /* Tell the shim to invalidate TLB after we rebuilt page tables.
-     * Set X8=1 directly because SYSCALL_EXEC_HAPPENED bypasses the
-     * normal X8 TLBI signaling in syscall_dispatch(). The shim checks
-     * X8 after HVC #5 return: if non-zero, it runs TLBI VMALLE1IS. */
-    hv_vcpu_set_reg(vcpu, HV_REG_X8, 1);
+    /* exec bypasses the normal syscall TLB signalling. */
+    hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_TPIDR_EL1, 1);
     g->need_tlbi = 0;
 
     /* Force HVF to synchronize all register writes */
@@ -692,7 +689,7 @@ int64_t sys_execve(hv_vcpu_t vcpu, guest_t *g,
         hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ELR_EL1, &_sync);
         hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SP_EL0, &_sync);
         hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SPSR_EL1, &_sync);
-        hv_vcpu_get_reg(vcpu, HV_REG_X8, &_sync);
+        hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_TPIDR_EL1, &_sync);
         (void)_sync;
     }
 
