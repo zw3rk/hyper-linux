@@ -162,7 +162,17 @@ static uint32_t guest_pick_ipa(uint32_t requested, uint32_t *out_max) {
  * silently creating a smaller VM whose later hv_vm_map fails with a cryptic
  * HV_BAD_ARGUMENT. Retries hv_vm_create for transient HVF resource exhaustion.
  * Returns HV_SUCCESS with the VM created, or an error (no VM) with a diagnostic. */
+static uint32_t precreated_vm_ipa;
+
 static hv_return_t guest_create_vm_ipa(uint32_t ipa) {
+    if (precreated_vm_ipa) {
+        if (precreated_vm_ipa != ipa) {
+            fprintf(stderr, "guest: precreated VM IPA mismatch\n");
+            return HV_BAD_ARGUMENT;
+        }
+        precreated_vm_ipa = 0;
+        return HV_SUCCESS;
+    }
     hv_return_t ret = HV_ERROR;
     for (int attempt = 0; attempt < 30; attempt++) {
         hv_vm_config_t config = hv_vm_config_create();
@@ -192,6 +202,12 @@ static hv_return_t guest_create_vm_ipa(uint32_t ipa) {
     fprintf(stderr, "guest: hv_vm_create failed: %d (ipa_bits=%u)\n",
             (int)ret, ipa);
     return ret;
+}
+
+int guest_precreate_vm(uint32_t ipa) {
+    if (guest_create_vm_ipa(ipa) != HV_SUCCESS) return -1;
+    precreated_vm_ipa = ipa;
+    return 0;
 }
 
 int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits, int is_rosetta) {

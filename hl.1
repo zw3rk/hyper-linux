@@ -11,6 +11,7 @@
 .Op Fl hvV
 .Op Fl t Ar seconds
 .Op Fl -timeout Ar seconds
+.Op Fl -fork-pool Ar size
 .Op Fl -umask-dir Ar octal
 .Op Fl -umask-file Ar octal
 .Op Fl -sysroot Ar path
@@ -102,6 +103,21 @@ guest makes no VM exits and was killed by the old 10-second default.
 It covers the main vCPU only and is inherited by
 .Fl -fork-child
 processes.
+.It Fl -fork-pool Ar size
+Pre-create up to
+.Ar size
+idle fork children across the guest process tree (0..1024).
+The default is the number of online host logical CPUs; 0 disables the pool.
+If the CPU count cannot be determined or exceeds 1024, specify a size.
+Each worker holds a VM and vCPU and can be used once.
+The pool refills asynchronously; when no worker is ready, fork uses the
+normal spawn path.
+Workers still receive the complete fork state and remain direct host
+children of the guest parent.
+Each parent may hold up to half the tree-wide limit (rounded up), leaving
+capacity for other parents.
+The initial process starts its pool immediately; descendants start theirs
+on their first fork.
 .It Fl -sysroot Ar path
 Path to a sysroot directory containing the dynamic linker and shared
 libraries (musl or glibc).

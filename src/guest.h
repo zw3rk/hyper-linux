@@ -265,6 +265,7 @@ static inline uint64_t guest_ipa(const guest_t *g, uint64_t offset) {
  * ipa_bits: IPA width for HVF VM (0 = auto-detect).
  * Returns 0 on success, -1 on failure. */
 int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits, int is_rosetta);
+int guest_precreate_vm(uint32_t ipa_bits);
 
 /* Initialize guest from a file backing, retaining the fd for shared mappings.
  * Returns 0 on success, -1 on failure. */

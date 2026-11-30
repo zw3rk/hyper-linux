@@ -25,6 +25,10 @@
 int proc_init(void);
 int proc_registry_fd(void);
 int proc_registry_attach(int fd);
+#define HL_FORK_POOL_MAX 1024
+int proc_pool_claim(int limit);
+int proc_pool_release(int slot);
+int proc_pool_has_capacity(int limit);
 int proc_registry_add(int64_t guest_pid, pid_t host_pid, const char *path);
 int proc_registry_exe(int64_t guest_pid, char *path, size_t size);
 

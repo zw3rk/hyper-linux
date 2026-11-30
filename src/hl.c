@@ -121,6 +121,8 @@ int main(int argc, char **argv) {
      * hang detector on the main vCPU; 0 disables it. */
     int timeout_sec = 0;
     int fork_child_fd = -1; /* IPC fd for --fork-child mode */
+    int pool_registry_fd = -1;
+    uint32_t pool_ipa = 0;
     const char *sysroot = NULL; /* Sysroot for dynamic linker resolution */
     int gdb_port = 0;         /* GDB RSP port (0 = disabled) */
     int gdb_stop_on_entry = 0; /* Wait for GDB attach before executing */
@@ -169,7 +171,7 @@ int main(int argc, char **argv) {
             /* System man path (last resort — replaces process) */
             execlp("man", "man", "1", "hl", (char *)NULL);
             /* man not available at all */
-            fprintf(stderr, "usage: hl [--verbose] [--timeout N] "
+            fprintf(stderr, "usage: hl [--verbose] [--timeout N] [--fork-pool N] "
                     "[--sysroot PATH] [--fs-mode legacy|rooted] "
                     "[--bind HOST:GUEST] [--isolated] "
                     "[--user UID[:GID]] "
@@ -236,6 +238,24 @@ int main(int argc, char **argv) {
                    arg_start + 1 < argc) {
             fork_child_fd = atoi(argv[arg_start + 1]);
             arg_start += 2;
+        } else if (strcmp(argv[arg_start], "--fork-pool") == 0 &&
+                   arg_start + 1 < argc) {
+            char *end = NULL;
+            errno = 0;
+            long n = strtol(argv[arg_start + 1], &end, 10);
+            if (errno || !end || end == argv[arg_start + 1] ||
+                *end || n < 0 || n > HL_FORK_POOL_MAX) {
+                fprintf(stderr, "hl: --fork-pool requires a size from 0 to %d\n",
+                        HL_FORK_POOL_MAX);
+                return 1;
+            }
+            hl_fork_pool_size = (int)n;
+            arg_start += 2;
+        } else if (strcmp(argv[arg_start], "--fork-pool-worker") == 0 &&
+                   arg_start + 2 < argc) {
+            pool_registry_fd = atoi(argv[arg_start + 1]);
+            pool_ipa = (uint32_t)strtoul(argv[arg_start + 2], NULL, 10);
+            arg_start += 3;
         } else if (strcmp(argv[arg_start], "--sysroot") == 0 &&
                    arg_start + 1 < argc) {
             sysroot = argv[arg_start + 1];
@@ -385,13 +405,24 @@ int main(int argc, char **argv) {
             break;
         } else {
             fprintf(stderr, "hl: unknown option: %s\n", argv[arg_start]);
-            fprintf(stderr, "usage: hl [--verbose] [--timeout N] "
+            fprintf(stderr, "usage: hl [--verbose] [--timeout N] [--fork-pool N] "
                     "[--sysroot PATH] [--fs-mode legacy|rooted] [--bind HOST:GUEST] "
                     "[--isolated] [--trace=fs,fd,dev,audio,proc,fork,sys] "
                     "[--audio-backend NAME] "
                     "[--gdb PORT] [--gdb-stop-on-entry] <elf-path> [args...]\n");
             return 1;
         }
+    }
+
+    if (hl_fork_pool_size < 0) {
+        long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+        if (cpus < 1 || cpus > HL_FORK_POOL_MAX) {
+            fprintf(stderr, "hl: cannot use host CPU count %ld for fork pool "
+                    "(supported: 1..%d); specify --fork-pool explicitly\n",
+                    cpus, HL_FORK_POOL_MAX);
+            return 1;
+        }
+        hl_fork_pool_size = (int)cpus;
     }
 
     /* Syscall volume profiling: HL_SYSCALL_STATS=1 or HL_TRACE=sys / --trace=sys */
@@ -401,6 +432,10 @@ int main(int argc, char **argv) {
 
     /* Fork-child mode: receive VM state over IPC and run.
      * Do not apply host profile defaults — child imports VFS from parent. */
+    if (pool_registry_fd >= 0 &&
+        (fork_child_fd < 0 || fork_pool_worker(fork_child_fd, pool_registry_fd,
+                                               pool_ipa) < 0))
+        return 1;
     if (fork_child_fd >= 0)
         return fork_child_main(fork_child_fd, verbose, timeout_sec);
 
@@ -1664,6 +1699,7 @@ too_many_regions:
     }
 
     /* ---- Step 8: vCPU execution loop ---- */
+    fork_pool_start(g.ipa_bits, verbose);
     int exit_code = vcpu_run_loop(vcpu, vexit, &g, verbose, timeout_sec, 1 /* main */);
 
     /* ---- Cleanup ---- */

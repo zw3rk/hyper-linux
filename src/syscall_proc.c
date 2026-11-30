@@ -230,6 +230,7 @@ fail: {
 }
 
 #define PROC_REGISTRY_SIZE 512
+#define PROC_POOL_MAX HL_FORK_POOL_MAX
 typedef struct {
     int64_t guest_pid;
     int64_t ppid, pgid, sid;
@@ -240,8 +241,14 @@ typedef struct {
 } proc_registry_entry_t;
 
 typedef struct {
+    pid_t host_pid;
+    uint64_t start_sec, start_usec;
+} proc_pool_entry_t;
+
+typedef struct {
     _Atomic uint32_t next_pid;
     proc_registry_entry_t entries[PROC_REGISTRY_SIZE];
+    proc_pool_entry_t pool[PROC_POOL_MAX];
 } proc_registry_t;
 
 static proc_registry_t *registry;
@@ -283,6 +290,10 @@ int proc_registry_attach(int fd) {
     void *p = mmap(NULL, sizeof(*registry), PROT_READ | PROT_WRITE,
                    MAP_SHARED, fd, 0);
     if (p == MAP_FAILED) return -1;
+    if (registry) {
+        munmap(registry, sizeof(*registry));
+        close(registry_fd);
+    }
     registry = p;
     registry_fd = fd;
     return 0;
@@ -305,6 +316,71 @@ static int registry_live(const proc_registry_entry_t *entry) {
     return info.pbi_status != SZOMB &&
            info.pbi_start_tvsec == entry->start_sec &&
            info.pbi_start_tvusec == entry->start_usec;
+}
+
+static int pool_entry_live(const proc_pool_entry_t *entry) {
+    struct proc_bsdinfo info;
+    if (registry_process_info(entry->host_pid, &info) < 0) {
+        if (errno == ESRCH) return 0;
+        return -1;
+    }
+    return info.pbi_status != SZOMB &&
+           info.pbi_start_tvsec == entry->start_sec &&
+           info.pbi_start_tvusec == entry->start_usec;
+}
+
+int proc_pool_has_capacity(int limit) {
+    if (registry_lock() < 0) return -1;
+    int count = 0, rc = 0;
+    for (int i = 0; i < PROC_POOL_MAX; i++) {
+        proc_pool_entry_t *entry = &registry->pool[i];
+        if (!entry->host_pid) continue;
+        int live = pool_entry_live(entry);
+        if (live < 0) { rc = -1; break; }
+        if (live) count++;
+        else memset(entry, 0, sizeof(*entry));
+    }
+    if (registry_unlock() < 0) return -1;
+    return rc < 0 ? -1 : count < limit;
+}
+
+int proc_pool_claim(int limit) {
+    struct proc_bsdinfo info;
+    if (registry_process_info(getpid(), &info) < 0) return -1;
+    if (registry_lock() < 0) return -1;
+    int count = 0, free_slot = -1, rc = -1;
+    for (int i = 0; i < PROC_POOL_MAX; i++) {
+        proc_pool_entry_t *entry = &registry->pool[i];
+        if (entry->host_pid) {
+            int live = pool_entry_live(entry);
+            if (live < 0) goto out;
+            if (live) { count++; continue; }
+            memset(entry, 0, sizeof(*entry));
+        }
+        if (free_slot < 0) free_slot = i;
+    }
+    if (count >= limit || free_slot < 0) { rc = -2; goto out; }
+    proc_pool_entry_t *entry = &registry->pool[free_slot];
+    entry->host_pid = getpid();
+    entry->start_sec = info.pbi_start_tvsec;
+    entry->start_usec = info.pbi_start_tvusec;
+    rc = free_slot;
+out:
+    if (registry_unlock() < 0) return -1;
+    return rc;
+}
+
+int proc_pool_release(int slot) {
+    if (slot < 0 || slot >= PROC_POOL_MAX) { errno = EINVAL; return -1; }
+    if (registry_lock() < 0) return -1;
+    proc_pool_entry_t *entry = &registry->pool[slot];
+    if (entry->host_pid != getpid()) {
+        registry_unlock();
+        errno = EINVAL;
+        return -1;
+    }
+    memset(entry, 0, sizeof(*entry));
+    return registry_unlock();
 }
 
 int proc_registry_add(int64_t guest_pid_val, pid_t host_pid, const char *path) {

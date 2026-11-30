@@ -43,9 +43,15 @@
 #include <dirent.h>             /* fdopendir, for DIR* reconstruction in child */
 #include <sys/wait.h>
 #include <mach-o/dyld.h>
+#include <pthread.h>
+#include <time.h>
 
 static int vfork_notify_fd = -1;
 static int vfork_shared = 0;
+int hl_fork_pool_size = -1;
+static hv_vcpu_t pool_vcpu;
+static hv_vcpu_exit_t *pool_vexit;
+static int pool_vcpu_ready;
 
 static int fork_clone_backing(int fd) {
     char dir[] = "/tmp/hl-fork-XXXXXX";
@@ -332,6 +338,254 @@ static int recv_fds(int sock, int *fds, int max_count, int *out_count) {
 
     free(cmsg_buf);
     return 0;
+}
+
+static int spawn_fork_child(int ipc_fd, int verbose, int worker,
+                            uint32_t ipa, pid_t *pid) {
+    char self_path[LINUX_PATH_MAX];
+    uint32_t path_len = sizeof(self_path);
+    if (_NSGetExecutablePath(self_path, &path_len) != 0) return ENAMETOOLONG;
+    char fd_str[32], pool_str[16], registry_str[32], ipa_str[16];
+    char timeout_str[16], dir_str[8], file_str[8], user_str[32];
+    char maps[64][48];
+    snprintf(fd_str, sizeof(fd_str), "%d", ipc_fd);
+    snprintf(pool_str, sizeof(pool_str), "%d", hl_fork_pool_size);
+    snprintf(registry_str, sizeof(registry_str), "%d", proc_registry_fd());
+    snprintf(ipa_str, sizeof(ipa_str), "%u", ipa);
+    char *args[148];
+    int n = 0, nmaps = 0;
+    args[n++] = self_path;
+    if (verbose) args[n++] = "--verbose";
+    args[n++] = "--audio-backend";
+    args[n++] = (char *)hl_audio_backend_name();
+    if (hl_watchdog_timeout_sec > 0) {
+        snprintf(timeout_str, sizeof(timeout_str), "%d", hl_watchdog_timeout_sec);
+        args[n++] = "--timeout"; args[n++] = timeout_str;
+    }
+    if (hl_umask_dir) {
+        snprintf(dir_str, sizeof(dir_str), "%03o", hl_umask_dir);
+        args[n++] = "--umask-dir"; args[n++] = dir_str;
+    }
+    if (hl_umask_file) {
+        snprintf(file_str, sizeof(file_str), "%03o", hl_umask_file);
+        args[n++] = "--umask-file"; args[n++] = file_str;
+    }
+    if (hl_id_user_set()) {
+        snprintf(user_str, sizeof(user_str), "%u:%u",
+                 hl_id_guest_uid(), hl_id_guest_gid());
+        args[n++] = "--user"; args[n++] = user_str;
+    }
+    for (int kind = 0; kind < 2; kind++) {
+        int count = kind ? hl_id_gid_map_count() : hl_id_uid_map_count();
+        for (int i = 0; i < count; i++) {
+            hl_id_map_t m;
+            int rc = kind ? hl_id_gid_map_get(i, &m) : hl_id_uid_map_get(i, &m);
+            if (rc < 0) continue;
+            if (nmaps >= 64 || n + 2 >= 138) return E2BIG;
+            snprintf(maps[nmaps], sizeof(maps[nmaps]), "%u:%u:%u:%u",
+                     m.host_start, m.guest_start, m.host_count, m.guest_count);
+            args[n++] = kind ? "--map-gid" : "--map-uid";
+            args[n++] = maps[nmaps++];
+        }
+    }
+    args[n++] = "--fork-pool"; args[n++] = pool_str;
+    if (worker) {
+        args[n++] = "--fork-pool-worker";
+        args[n++] = registry_str; args[n++] = ipa_str;
+    }
+    args[n++] = "--fork-child"; args[n++] = fd_str; args[n] = NULL;
+
+    posix_spawnattr_t attr;
+    posix_spawn_file_actions_t actions;
+    int rc = posix_spawnattr_init(&attr);
+    if (rc) return rc;
+    rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    if (rc) { posix_spawnattr_destroy(&attr); return rc; }
+    rc = posix_spawn_file_actions_init(&actions);
+    if (rc) { posix_spawnattr_destroy(&attr); return rc; }
+    if (worker) {
+        for (int i = 0; i < 3 && !rc; i++)
+            rc = posix_spawn_file_actions_addopen(&actions, i, "/dev/null",
+                                                  i ? O_WRONLY : O_RDONLY, 0);
+        if (!rc) rc = posix_spawn_file_actions_addinherit_np(&actions,
+                                                             proc_registry_fd());
+    } else {
+        for (int i = 0; i < 3 && !rc; i++)
+            rc = posix_spawn_file_actions_addinherit_np(&actions, i);
+    }
+    if (!rc) rc = posix_spawn_file_actions_addinherit_np(&actions, ipc_fd);
+    extern char **environ;
+    if (!rc) rc = posix_spawn(pid, self_path, &actions, &attr, args, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
+    return rc;
+}
+
+int fork_pool_worker(int ipc_fd, int registry_fd, uint32_t ipa_bits) {
+    if (!hl_fork_pool_size || !ipa_bits || ipc_fd < 3 || registry_fd < 3 ||
+        proc_registry_attach(registry_fd) < 0) return -1;
+    int slot = proc_pool_claim(hl_fork_pool_size);
+    if (slot < 0) {
+        char reply = slot == -2 ? 'F' : 'E';
+        ipc_write_all(ipc_fd, &reply, 1);
+        return -1;
+    }
+    char reply = 'E';
+    if (guest_precreate_vm(ipa_bits) < 0 ||
+        hv_vcpu_create(&pool_vcpu, &pool_vexit, NULL) != HV_SUCCESS)
+        goto failed;
+    pool_vcpu_ready = 1;
+    reply = 'R';
+    if (ipc_write_all(ipc_fd, &reply, 1) < 0) goto failed;
+    char activate;
+    if (ipc_read_all(ipc_fd, &activate, 1) < 0 || activate != 'A')
+        goto failed;
+    if (proc_pool_release(slot) < 0) return -1;
+    int fds[3], count = 0;
+    if (recv_fds(ipc_fd, fds, 3, &count) < 0 || count != 3) return -1;
+    for (int i = 0; i < 3; i++) {
+        if (dup2(fds[i], i) < 0) return -1;
+        close(fds[i]);
+    }
+    return 0;
+failed:
+    if (reply == 'E') ipc_write_all(ipc_fd, &reply, 1);
+    proc_pool_release(slot);
+    return -1;
+}
+
+typedef struct { pid_t pid; int fd; } pool_entry_t;
+static pool_entry_t pool_entries[HL_FORK_POOL_MAX];
+static int pool_count;
+static uint32_t pool_ipa;
+static int pool_verbose;
+static int pool_started;
+static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pool_cond = PTHREAD_COND_INITIALIZER;
+
+static void *fork_pool_refill(void *unused) {
+    (void)unused;
+    for (;;) {
+        pthread_mutex_lock(&pool_lock);
+        for (int i = 0; i < pool_count;) {
+            int status;
+            pid_t r = waitpid(pool_entries[i].pid, &status, WNOHANG);
+            if (r == pool_entries[i].pid || (r < 0 && errno == ECHILD)) {
+                close(pool_entries[i].fd);
+                pool_entries[i] = pool_entries[--pool_count];
+            } else {
+                if (r < 0 && errno != EINTR)
+                    fprintf(stderr, "hl: fork pool wait failed: %s\n",
+                            strerror(errno));
+                i++;
+            }
+        }
+        int local_limit = (hl_fork_pool_size + 1) / 2;
+        int room = pool_count < local_limit;
+        pthread_mutex_unlock(&pool_lock);
+        int capacity = room ? proc_pool_has_capacity(hl_fork_pool_size) : 0;
+        if (capacity < 0) {
+            fprintf(stderr, "hl: fork pool accounting failed: %s\n", strerror(errno));
+            capacity = 0;
+        }
+        if (capacity) {
+            int sockets[2];
+            pid_t pid;
+            int rc = socketpair(AF_UNIX, SOCK_STREAM, 0, sockets);
+            if (rc == 0) {
+                rc = spawn_fork_child(sockets[1], pool_verbose, 1, pool_ipa, &pid);
+                close(sockets[1]);
+                if (!rc) {
+                    char reply;
+                    int got = ipc_read_all(sockets[0], &reply, 1);
+                    if (!got && reply == 'R') {
+                        pthread_mutex_lock(&pool_lock);
+                        pool_entries[pool_count++] = (pool_entry_t){pid, sockets[0]};
+                        pthread_mutex_unlock(&pool_lock);
+                        if (hl_trace_on(HL_TRACE_FORK))
+                            hl_trace(HL_TRACE_FORK, "pool ready host=%d", pid);
+                        continue;
+                    }
+                    if (got || reply != 'F')
+                        fprintf(stderr, "hl: fork pool worker initialization failed\n");
+                    close(sockets[0]);
+                    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+                } else {
+                    fprintf(stderr, "hl: fork pool spawn failed: %s\n", strerror(rc));
+                    close(sockets[0]);
+                }
+            } else {
+                fprintf(stderr, "hl: fork pool socketpair failed: %s\n", strerror(errno));
+            }
+        }
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec++;
+        pthread_mutex_lock(&pool_lock);
+        pthread_cond_timedwait(&pool_cond, &pool_lock, &until);
+        pthread_mutex_unlock(&pool_lock);
+    }
+}
+
+void fork_pool_start(uint32_t ipa_bits, int verbose) {
+    if (!hl_fork_pool_size) return;
+    pthread_mutex_lock(&pool_lock);
+    if (pool_started) {
+        pthread_mutex_unlock(&pool_lock);
+        return;
+    }
+    pool_started = 1;
+    pool_ipa = ipa_bits;
+    pool_verbose = verbose;
+    pthread_t thread;
+    int rc = pthread_create(&thread, NULL, fork_pool_refill, NULL);
+    if (rc) {
+        fprintf(stderr, "hl: fork pool thread failed: %s\n", strerror(rc));
+        pthread_mutex_unlock(&pool_lock);
+        return;
+    }
+    pthread_detach(thread);
+    pthread_mutex_unlock(&pool_lock);
+}
+
+static int fork_pool_take(pid_t *pid, int *fd) {
+    pthread_mutex_lock(&pool_lock);
+    while (pool_count) {
+        pool_entry_t *last = &pool_entries[pool_count - 1];
+        int status;
+        pid_t r = waitpid(last->pid, &status, WNOHANG);
+        if (r == 0) break;
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && errno != ECHILD) {
+            fprintf(stderr, "hl: fork pool wait failed: %s\n", strerror(errno));
+            pthread_mutex_unlock(&pool_lock);
+            return 0;
+        }
+        close(last->fd);
+        pool_count--;
+    }
+    if (!pool_count) {
+        pthread_cond_signal(&pool_cond);
+        pthread_mutex_unlock(&pool_lock);
+        return 0;
+    }
+    pool_entry_t entry = pool_entries[--pool_count];
+    pthread_cond_signal(&pool_cond);
+    pthread_mutex_unlock(&pool_lock);
+    char activate = 'A';
+    int stdio_fds[] = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO};
+    if (ipc_write_all(entry.fd, &activate, 1) < 0 ||
+        send_fds(entry.fd, stdio_fds, 3) < 0) {
+        fprintf(stderr, "hl: fork pool activation failed: %s\n", strerror(errno));
+        close(entry.fd);
+        while (waitpid(entry.pid, NULL, 0) < 0 && errno == EINTR) {}
+        return 0;
+    }
+    *pid = entry.pid;
+    *fd = entry.fd;
+    if (hl_trace_on(HL_TRACE_FORK))
+        hl_trace(HL_TRACE_FORK, "pool take host=%d", entry.pid);
+    return 1;
 }
 
 /* ---------- fork_child_main ---------- */
@@ -1028,7 +1282,12 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
     /* Step 8: Create vCPU and set up registers */
     hv_vcpu_t vcpu;
     hv_vcpu_exit_t *vexit;
-    HV_CHECK(hv_vcpu_create(&vcpu, &vexit, NULL));
+    if (pool_vcpu_ready) {
+        vcpu = pool_vcpu;
+        vexit = pool_vexit;
+    } else {
+        HV_CHECK(hv_vcpu_create(&vcpu, &vexit, NULL));
+    }
     g.vcpu = vcpu;
     g.exit = vexit;
     g.vcpu_valid = 1;
@@ -1686,134 +1945,31 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
     if (shared_vfork && (g->shm_fd < 0 || g->is_rosetta))
         return -LINUX_ENOSYS;
 
+    fork_pool_start(g->ipa_bits, verbose);
+
     if (verbose)
         fprintf(stderr, "hl: clone(flags=0x%llx, vfork=%d)\n",
                 (unsigned long long)flags, is_vfork);
 
-    /* Step 1: Create socketpair for IPC */
-    int sock_fds[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sock_fds) < 0) {
-        fprintf(stderr, "hl: clone: socketpair failed: %s\n", strerror(errno));
-        return -LINUX_ENOMEM;
-    }
-
-    /* Step 2: Find our own executable path */
-    char self_path[LINUX_PATH_MAX];
-    uint32_t path_len = sizeof(self_path);
-    if (_NSGetExecutablePath(self_path, &path_len) != 0) {
-        fprintf(stderr, "hl: clone: _NSGetExecutablePath failed\n");
-        close(sock_fds[0]);
-        close(sock_fds[1]);
-        return -LINUX_ENOMEM;
-    }
-
-    /* Step 3: Spawn child hl process */
-    char fd_str[32];
-    snprintf(fd_str, sizeof(fd_str), "%d", sock_fds[1]);
-
-    /* Build child argv: [hl_path, [--verbose,] --audio-backend NAME,
-     * [--timeout N,] [--user UID:GID,] [--map-uid/--map-gid SPEC,]*
-     * --fork-child, fd, NULL].  Sized for the max map entries
-     * (HL_ID_MAP_MAX * 2 tokens) plus the fixed slots. */
-    char *child_argv[132];
-    int ci = 0;
-    child_argv[ci++] = self_path;
-    if (verbose) child_argv[ci++] = "--verbose";
-    /* The backend is process-local state, not part of the IPC header, and
-     * fork_child_main() returns before hl.c applies profile defaults — so a
-     * child of `hl --audio-backend null` used to fall back to the compiled
-     * default and open a real Core Audio queue. Pass it through. */
-    child_argv[ci++] = "--audio-backend";
-    child_argv[ci++] = (char *)hl_audio_backend_name();
-    /* Inherit the parent's opt-in watchdog. Absent → child defaults to off. */
-    char timeout_str[16];
-    if (hl_watchdog_timeout_sec > 0) {
-        snprintf(timeout_str, sizeof(timeout_str), "%d", hl_watchdog_timeout_sec);
-        child_argv[ci++] = "--timeout";
-        child_argv[ci++] = timeout_str;
-    }
-    char umask_dir_str[8], umask_file_str[8];
-    if (hl_umask_dir) {
-        snprintf(umask_dir_str, sizeof(umask_dir_str), "%03o", hl_umask_dir);
-        child_argv[ci++] = "--umask-dir";
-        child_argv[ci++] = umask_dir_str;
-    }
-    if (hl_umask_file) {
-        snprintf(umask_file_str, sizeof(umask_file_str), "%03o", hl_umask_file);
-        child_argv[ci++] = "--umask-file";
-        child_argv[ci++] = umask_file_str;
-    }
-    /* Inherit the identity mapping so guest fork children present the same
-     * uid/gid as their parent.  The self entry re-derives itself in the
-     * child (the invoking host user is the same), so only the --user flag
-     * and the explicit map entries are re-sent. */
-    if (hl_id_user_set()) {
-        char user_str[32];
-        snprintf(user_str, sizeof(user_str), "%u:%u",
-                 hl_id_guest_uid(), hl_id_guest_gid());
-        child_argv[ci++] = "--user";
-        child_argv[ci++] = user_str;
-    }
-    for (int i = 0; i < hl_id_uid_map_count() && ci < 128; i++) {
-        hl_id_map_t m;
-        char map_str[48];
-        if (hl_id_uid_map_get(i, &m) < 0)
-            continue;
-        snprintf(map_str, sizeof(map_str), "%u:%u:%u:%u",
-                 m.host_start, m.guest_start, m.host_count, m.guest_count);
-        child_argv[ci++] = "--map-uid";
-        child_argv[ci++] = map_str;
-    }
-    for (int i = 0; i < hl_id_gid_map_count() && ci < 128; i++) {
-        hl_id_map_t m;
-        char map_str[48];
-        if (hl_id_gid_map_get(i, &m) < 0)
-            continue;
-        snprintf(map_str, sizeof(map_str), "%u:%u:%u:%u",
-                 m.host_start, m.guest_start, m.host_count, m.guest_count);
-        child_argv[ci++] = "--map-gid";
-        child_argv[ci++] = map_str;
-    }
-    child_argv[ci++] = "--fork-child";
-    child_argv[ci++] = fd_str;
-    child_argv[ci] = NULL;
-
-    /* Set up spawn attributes — close all inherited FDs by default.
-     * POSIX_SPAWN_CLOEXEC_DEFAULT (macOS extension) marks all FDs as
-     * close-on-exec in the child. Without this, ALL parent host FDs
-     * (pipes, sockets, etc.) leak into the child hl process, wasting
-     * file descriptors and potentially preventing pipe EOF detection. */
-    posix_spawnattr_t spawn_attr;
-    posix_spawnattr_init(&spawn_attr);
-    posix_spawnattr_setflags(&spawn_attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
-
-    /* Set up file actions — explicitly inherit only needed FDs.
-     * With CLOEXEC_DEFAULT, everything is closed unless we opt in. */
-    posix_spawn_file_actions_t file_actions;
-    posix_spawn_file_actions_init(&file_actions);
-    posix_spawn_file_actions_addinherit_np(&file_actions, STDIN_FILENO);
-    posix_spawn_file_actions_addinherit_np(&file_actions, STDOUT_FILENO);
-    posix_spawn_file_actions_addinherit_np(&file_actions, STDERR_FILENO);
-    posix_spawn_file_actions_addinherit_np(&file_actions, sock_fds[1]);
-
-    extern char **environ;
     pid_t child_host_pid;
-    int spawn_ret = posix_spawn(&child_host_pid, self_path, &file_actions,
-                                 &spawn_attr, child_argv, environ);
-    posix_spawn_file_actions_destroy(&file_actions);
-    posix_spawnattr_destroy(&spawn_attr);
-
-    if (spawn_ret != 0) {
-        fprintf(stderr, "hl: clone: posix_spawn failed: %s\n",
-                strerror(spawn_ret));
-        close(sock_fds[0]);
+    int ipc_sock;
+    if (!fork_pool_take(&child_host_pid, &ipc_sock)) {
+        int sock_fds[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sock_fds) < 0) {
+            fprintf(stderr, "hl: clone: socketpair failed: %s\n", strerror(errno));
+            return -LINUX_ENOMEM;
+        }
+        int spawn_ret = spawn_fork_child(sock_fds[1], verbose, 0, 0,
+                                         &child_host_pid);
         close(sock_fds[1]);
-        return -LINUX_ENOMEM;
+        if (spawn_ret) {
+            fprintf(stderr, "hl: clone: posix_spawn failed: %s\n",
+                    strerror(spawn_ret));
+            close(sock_fds[0]);
+            return -LINUX_ENOMEM;
+        }
+        ipc_sock = sock_fds[0];
     }
-
-    /* Close child's end of socketpair in parent */
-    close(sock_fds[1]);
-    int ipc_sock = sock_fds[0];
 
     /* Step 4: Assign guest PID to child */
     int64_t child_guest_pid = proc_alloc_pid();
