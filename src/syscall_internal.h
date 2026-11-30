@@ -118,7 +118,7 @@ int linux_to_mac_status_flags(int linux_flags);
 /* Translate a Linux fcntl(2) F_*LK lock type (struct flock.l_type:
  * F_RDLCK=0, F_WRLCK=1, F_UNLCK=2) to the macOS equivalent
  * (F_RDLCK=1, F_WRLCK=3, F_UNLCK=2); -1 if unknown.  Used by
- * sys_fcntl F_SETLK/F_SETLKW. */
+ * sys_fcntl F_SETLK/F_SETLKW and by flock_ns.c. */
 int linux_to_mac_flock_type(int linux_type);
 
 /* Translate a macOS fcntl(2) lock type back to the Linux equivalent;

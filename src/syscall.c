@@ -34,6 +34,7 @@
 #include "futex.h"
 #include "thread.h"
 #include "fd_object.h"
+#include "flock_ns.h"
 #include "trace.h"
 #include "vfs.h"
 #include "device.h"
@@ -221,6 +222,9 @@ int fd_alloc_at(int fd, int type, int host_fd) {
             else if (old_type == FD_EPOLL || old_type == FD_VIRTUAL_DIR)
                 old_epoll = fd_table[fd].dir;   /* plain free() below */
         }
+        /* The slot is overwritten: retire any flock(2)-namespace lock
+         * it held (fd_lock held; non-blocking only — see flock_ns.h). */
+        hl_flock_fd_released(fd);
     }
     hl_descriptor_t *old_desc = fd_table[fd].desc;
     hl_open_file_t *old_of = fd_table[fd].of;
@@ -266,6 +270,10 @@ int fd_alloc_at(int fd, int type, int host_fd) {
  * with a new host_fd/dir, and then our stale writes would corrupt
  * the new entry. */
 void fd_mark_closed_unlocked(int fd) {
+    /* fd_lock held by contract (see syscall_internal.h).  Retire any
+     * flock(2)-namespace lock this slot held (non-blocking only —
+     * see flock_ns.h). */
+    hl_flock_fd_released(fd);
     fd_table[fd].type = FD_CLOSED;
     fd_table[fd].host_fd = -1;
     fd_table[fd].dir = NULL;
@@ -295,6 +303,9 @@ int fd_snapshot_and_close(int fd, fd_entry_t *out) {
     *out = fd_table[fd];
     if (out->desc)
         atomic_store(&out->desc->removed, true);
+    /* Slot is being closed: retire any flock(2)-namespace lock it
+     * held (fd_lock held; non-blocking only — see flock_ns.h). */
+    hl_flock_fd_released(fd);
     /* Detach from table; caller owns snapshot (desc/of/dir/host_fd). */
     fd_table[fd].type = FD_CLOSED;
     fd_table[fd].host_fd = -1;
@@ -2010,12 +2021,15 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
         result = sys_truncate(g, x0, (int64_t)x1);
         break;
     case SYS_flock: {
-        /* Passthrough to macOS flock(). Linux and macOS flock operations
-         * use the same constants: LOCK_SH=1, LOCK_EX=2, LOCK_UN=8,
-         * LOCK_NB=4 — so no flag translation is needed. */
-        int host_fd = fd_to_host((int)x0);
-        if (host_fd < 0) { result = -LINUX_EBADF; break; }
-        result = flock(host_fd, (int)x1) < 0 ? linux_errno() : 0;
+        /* Emulate Linux's separate flock(2) namespace. The operations
+         * are NOT the same constants (Linux LOCK_SH=1, LOCK_EX=2,
+         * LOCK_UN=8 vs macOS F_RDLCK=1, F_WRLCK=3, F_UNLCK=2), and
+         * macOS additionally merges flock(2) and fcntl locks into one
+         * vnode list while Linux keeps two namespaces.  flock_ns.c
+         * handles both: it translates the op and takes the kernel lock
+         * on a hidden sidecar inode so flock(2) and fcntl F_*LK
+         * locks stay independent. */
+        result = hl_flock_set((int)x0, (int)x1);
         break;
     }
     case SYS_setuid:

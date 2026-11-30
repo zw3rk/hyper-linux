@@ -25,6 +25,7 @@
 #include "syscall_proc.h"   /* proc_get_sysroot */
 #include "guest.h"
 #include "fd_object.h"
+#include "flock_ns.h"
 #include "syscall_stats.h"   /* syscall_stats_clear_fd */
 #include "vfs.h"
 #include "device.h"
@@ -1024,6 +1025,12 @@ int64_t sys_dup(int oldfd) {
         hl_vdir_retain(fd_table[oldfd].dir);
         fd_table[guest_fd].dir = fd_table[oldfd].dir;
     }
+    /* Carry flock(2)-namespace membership: the lock is per open file
+     * description, so the duplicate joins the source's group (fd_lock
+     * held for the table write; see flock_ns.h). */
+    pthread_mutex_lock(&fd_lock);
+    hl_flock_dup(oldfd, guest_fd);
+    pthread_mutex_unlock(&fd_lock);
 
     return guest_fd;
 }
@@ -1073,6 +1080,12 @@ int64_t sys_dup3(int oldfd, int newfd, int linux_flags) {
                 close(dir_fd);
         }
     }
+    /* Carry flock(2)-namespace membership across the dup (see sys_dup).
+     * The overwriting fd_alloc_at() above already retired whatever the
+     * old newfd slot held. */
+    pthread_mutex_lock(&fd_lock);
+    hl_flock_dup(oldfd, newfd);
+    pthread_mutex_unlock(&fd_lock);
 
     return newfd;
 }
@@ -1158,6 +1171,10 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
                     close(dir_fd);
             }
         }
+        /* Carry flock(2)-namespace membership across the dup (see sys_dup) */
+        pthread_mutex_lock(&fd_lock);
+        hl_flock_dup(fd, gfd);
+        pthread_mutex_unlock(&fd_lock);
         return gfd;
     }
     case 1: /* F_GETFD */

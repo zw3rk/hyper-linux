@@ -86,7 +86,8 @@ HL_SRCS := $(addprefix $(SRC_DIR)/,hl.c guest.c elf.c syscall.c \
            syscall_proc.c proc_emulation.c syscall_exec.c \
            fork_ipc.c syscall_signal.c syscall_net.c stack.c \
            thread.c futex.c vdso.c crash_report.c rosetta.c \
-           gdb_stub.c trace.c syscall_stats.c fd_object.c vfs.c device.c \
+           gdb_stub.c trace.c syscall_stats.c fd_object.c flock_ns.c \
+           vfs.c device.c \
            audio.c audio_oss.c audio_coreaudio.c app_open.c)
 HL_HDRS := $(addprefix $(SRC_DIR)/,guest.h elf.h syscall.h \
            syscall_internal.h syscall_fs.h syscall_io.h \
@@ -95,7 +96,8 @@ HL_HDRS := $(addprefix $(SRC_DIR)/,guest.h elf.h syscall.h \
            proc_emulation.h syscall_exec.h fork_ipc.h \
            syscall_signal.h syscall_net.h stack.h hv_util.h \
            thread.h futex.h vdso.h crash_report.h rosetta.h \
-           gdb_stub.h trace.h syscall_stats.h fd_object.h vfs.h device.h \
+           gdb_stub.h trace.h syscall_stats.h fd_object.h flock_ns.h \
+           vfs.h device.h \
            audio.h audio_oss.h linux_oss_abi.h app_open.h fd_digest.h \
            aot_format.h)
 
