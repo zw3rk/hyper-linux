@@ -123,6 +123,7 @@ struct guest_t;  /* Forward declaration */
 /* Load and parse an ELF64 file. Validates header, extracts PT_LOAD info.
  * Returns 0 on success, -1 on failure. Does NOT copy to guest yet. */
 int elf_load(const char *path, elf_info_t *info);
+int elf_load_exec(const char *path, elf_info_t *info);
 
 /* Copy ELF segments into guest memory. Call after elf_load() and guest_init().
  * Also copies program headers into guest memory for AT_PHDR.

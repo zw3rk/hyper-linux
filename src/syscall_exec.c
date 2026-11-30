@@ -139,7 +139,7 @@ int64_t sys_execve(hv_vcpu_t vcpu, guest_t *g,
     /* Step 3: Try loading as ELF; if that fails, check for shebang (#!).
      * Linux kernel handles shebangs transparently in binfmt_script. */
     elf_info_t elf_info;
-    if (elf_load(path, &elf_info) < 0) {
+    if (elf_load_exec(path, &elf_info) < 0) {
         /* Not a valid ELF — check if it's a script with a shebang line
          * (binfmt_script: "#! /interpreter [one-optional-arg]"). */
         char shebang_buf[256];
@@ -217,7 +217,7 @@ int64_t sys_execve(hv_vcpu_t vcpu, guest_t *g,
         }
         path[sizeof(path) - 1] = '\0';
 
-        if (elf_load(path, &elf_info) < 0) {
+        if (elf_load_exec(path, &elf_info) < 0) {
             free(argv_buf); free(envp_buf);
             return -LINUX_ENOENT;
         }

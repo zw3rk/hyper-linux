@@ -17,19 +17,23 @@
 #include <errno.h>
 #include <sys/stat.h>
 
-int elf_load(const char *path, elf_info_t *info) {
+static int elf_load_impl(const char *path, elf_info_t *info, int quiet_missing) {
     memset(info, 0, sizeof(*info));
 
     FILE *f = fopen(path, "rb");
     if (!f) {
-        perror(path);
+        if (!quiet_missing || errno != ENOENT)
+            perror(path);
         return -1;
     }
 
     /* Read ELF header */
     elf64_ehdr_t ehdr;
-    if (fread(&ehdr, sizeof(ehdr), 1, f) != 1) {
-        fprintf(stderr, "%s: failed to read ELF header\n", path);
+    size_t hdr_len = fread(&ehdr, 1, sizeof(ehdr), f);
+    if (hdr_len != sizeof(ehdr)) {
+        if (ferror(f) || hdr_len < 2 ||
+            ehdr.e_ident[0] != '#' || ehdr.e_ident[1] != '!')
+            fprintf(stderr, "%s: failed to read ELF header\n", path);
         fclose(f);
         return -1;
     }
@@ -37,7 +41,8 @@ int elf_load(const char *path, elf_info_t *info) {
     /* Validate magic */
     if (ehdr.e_ident[0] != ELFMAG0 || ehdr.e_ident[1] != ELFMAG1 ||
         ehdr.e_ident[2] != ELFMAG2 || ehdr.e_ident[3] != ELFMAG3) {
-        fprintf(stderr, "%s: not an ELF file\n", path);
+        if (ehdr.e_ident[0] != '#' || ehdr.e_ident[1] != '!')
+            fprintf(stderr, "%s: not an ELF file\n", path);
         fclose(f);
         return -1;
     }
@@ -181,6 +186,14 @@ int elf_load(const char *path, elf_info_t *info) {
     free(ph_buf);
     fclose(f);
     return 0;
+}
+
+int elf_load(const char *path, elf_info_t *info) {
+    return elf_load_impl(path, info, 0);
+}
+
+int elf_load_exec(const char *path, elf_info_t *info) {
+    return elf_load_impl(path, info, 1);
 }
 
 int elf_map_segments(const elf_info_t *info, const char *path,
