@@ -43,6 +43,7 @@ typedef struct hl_vfs {
     hl_mount_t mounts[HL_VFS_MAX_MOUNTS];
     int nmounts;
     char cwd[HL_VFS_PATH_MAX];      /* guest absolute CWD */
+    char root[HL_VFS_PATH_MAX];     /* root in the original guest namespace */
     char guest_home[HL_VFS_PATH_MAX];
     char sysroot[HL_VFS_PATH_MAX];  /* loader sysroot (separate from binds) */
     uint64_t next_mount_id;
@@ -74,6 +75,9 @@ int hl_vfs_set_cwd(const char *guest_abs);
 const char *hl_vfs_cwd(void);
 /* Thread-safe snapshot of the virtual CWD. */
 void hl_vfs_cwd_copy(char *out, size_t out_sz);
+int hl_vfs_set_root(const char *guest_abs);
+int hl_vfs_chrooted(void);
+int hl_vfs_visible_path(const char *guest_abs, char *out, size_t out_sz);
 
 /* Add bind: guest_prefix -> host_path. Longest prefix wins. */
 int hl_vfs_add_bind(const char *guest_prefix, const char *host_path,

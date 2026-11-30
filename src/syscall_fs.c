@@ -172,7 +172,7 @@ static int resolve_path_for_op_ex(int dirfd, const char *guest_path,
         if (rc < 0) {
             /* Dynamic linker probes absolute nix RPATHs outside binds.
              * Fall back to --sysroot /lib/basename for library loads. */
-            if (guest_path[0] == '/' && !create_mode) {
+            if (guest_path[0] == '/' && !create_mode && !hl_vfs_chrooted()) {
                 char tmp[LINUX_PATH_MAX];
                 const char *sr = resolve_sysroot_path(guest_path, tmp,
                                                       sizeof(tmp));
@@ -501,7 +501,7 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
             /* Absolute nix-store / loader paths often fall outside binds.
              * Fall back to --sysroot basename resolution so dynamic
              * binaries (e.g. xmms) can open libgtk-1.2.so.0 etc. */
-            if (path[0] == '/' && !create_mode) {
+            if (path[0] == '/' && !create_mode && !hl_vfs_chrooted()) {
                 const char *sr = resolve_sysroot_path(path, sysroot_buf,
                                                       sizeof(sysroot_buf));
                 if (sr != path) {
@@ -588,7 +588,7 @@ do_open:
     int open_errno = errno;
     if (beneath_rootfd >= 0) { close(beneath_rootfd); beneath_rootfd = -1; }
     /* Rooted miss that looked like a host path: try sysroot basename. */
-    if (host_fd < 0 && path[0] == '/' && !create_mode) {
+    if (host_fd < 0 && path[0] == '/' && !create_mode && !hl_vfs_chrooted()) {
         const char *sr = resolve_sysroot_path(path, sysroot_buf,
                                               sizeof(sysroot_buf));
         if (sr != path) {
@@ -1455,22 +1455,22 @@ int64_t sys_chroot(guest_t *g, uint64_t path_gva) {
     char path[LINUX_PATH_MAX];
     if (guest_read_str(g, path_gva, path, sizeof(path)) < 0)
         return -LINUX_EFAULT;
-    /* Emulate chroot by updating the sysroot prefix.  All path resolution
-     * already redirects through sysroot.  chroot("/") is a no-op — the
-     * guest already sees "/" as root, and resetting sysroot to "/" would
-     * break dynamic linker resolution.  Real chroot() requires root and
-     * doesn't make sense in hl's single-process VM.  This enables
-     * coreutils stdbuf (which does fork → chroot("/") → exec) and the
-     * chroot coreutil itself. */
-    if (strcmp(path, "/") != 0 && hl_vfs_mode() == HL_FS_ROOTED) {
-        /* Resolve first: storing an unresolved guest path as the host
-         * sysroot prefix corrupted every later absolute resolution. */
+    if (hl_vfs_mode() == HL_FS_ROOTED) {
         hl_vfs_resolve_t r;
         int rc = hl_vfs_resolve_at(LINUX_AT_FDCWD, path, 1, 0, &r);
         if (rc < 0) return rc;
+        if (r.is_virtual) {
+            if (!hl_vfs_is_synthetic_dir(r.guest_abs)) return -LINUX_ENOTDIR;
+            rc = hl_vfs_set_root(r.guest_abs);
+            if (rc == 0 && !hl_vfs_chrooted())
+                proc_set_sysroot(hl_vfs_sysroot());
+            return rc;
+        }
         struct stat rst;
         if (stat(r.host_path, &rst) < 0) return linux_errno();
         if (!S_ISDIR(rst.st_mode)) return -LINUX_ENOTDIR;
+        rc = hl_vfs_set_root(r.guest_abs);
+        if (rc < 0) return rc;
         proc_set_sysroot(r.host_path);
         return 0;
     }

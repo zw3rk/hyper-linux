@@ -91,7 +91,8 @@ int64_t sys_execve(hv_vcpu_t vcpu, guest_t *g,
         if (rc < 0) return rc;
         if (r.is_virtual) return -LINUX_EACCES;   /* nothing to exec there */
         snprintf(path, sizeof(path), "%s", r.host_path);
-        snprintf(path_guest, sizeof(path_guest), "%s", r.guest_abs);
+        if (hl_vfs_visible_path(r.guest_abs, path_guest, sizeof(path_guest)) < 0)
+            snprintf(path_guest, sizeof(path_guest), "%s", guest_path);
     } else {
         snprintf(path, sizeof(path), "%s", guest_path);
         snprintf(path_guest, sizeof(path_guest), "%s", guest_path);
@@ -248,8 +249,18 @@ int64_t sys_execve(hv_vcpu_t vcpu, guest_t *g,
     interp_resolved[0] = '\0';
 
     if (!need_rosetta && elf_info.interp_path[0] != '\0') {
-        elf_resolve_interp(proc_get_sysroot(), elf_info.interp_path,
-                           interp_resolved, sizeof(interp_resolved));
+        if (hl_vfs_chrooted()) {
+            hl_vfs_resolve_t ir;
+            if (hl_vfs_resolve_at(LINUX_AT_FDCWD, elf_info.interp_path,
+                                  1, 0, &ir) < 0 || ir.is_virtual) {
+                free(argv_buf); free(envp_buf);
+                return -LINUX_ENOENT;
+            }
+            snprintf(interp_resolved, sizeof(interp_resolved), "%s", ir.host_path);
+        } else {
+            elf_resolve_interp(proc_get_sysroot(), elf_info.interp_path,
+                               interp_resolved, sizeof(interp_resolved));
+        }
 
         if (verbose)
             fprintf(stderr, "hl: execve: pre-validating interpreter: %s\n",
