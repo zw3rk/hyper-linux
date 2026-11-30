@@ -14,6 +14,7 @@
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <errno.h>
 #include <sys/stat.h>
 
 int elf_load(const char *path, elf_info_t *info) {
@@ -328,4 +329,58 @@ void elf_resolve_interp(const char *sysroot, const char *interp_path,
     /* Strategy 3: use interp_path as-is */
     strncpy(out, interp_path, out_sz - 1);
     out[out_sz - 1] = '\0';
+}
+
+int elf_parse_shebang(const char *script, char *line, size_t line_sz,
+                      const char **interp, const char **interp_arg) {
+    if (interp) *interp = NULL;
+    if (interp_arg) *interp_arg = NULL;
+    if (!script || !line || line_sz < 3)
+        return -ENOEXEC;
+
+    int fd = open(script, O_RDONLY);
+    if (fd < 0)
+        return -ENOENT;
+    ssize_t n = read(fd, line, line_sz - 1);
+    close(fd);
+    if (n < 2 || line[0] != '#' || line[1] != '!')
+        return -ENOEXEC;
+    line[n] = '\0';
+
+    /* End of the shebang line (the rest of the file is the script). */
+    char *eol = strchr(line + 2, '\n');
+    if (eol) *eol = '\0';
+
+    /* Interpreter path: skip leading whitespace. */
+    char *start = line + 2;
+    while (*start == ' ' || *start == '\t')
+        start++;
+    if (*start == '\0')
+        return -ENOEXEC;
+
+    /* At most one optional argument, whitespace-trimmed. Trimming goes
+     * through a non-const pointer: the out-params are const, but the
+     * buffer they point into is the caller's writable <line>. */
+    const char *arg = NULL;
+    char *space = start;
+    while (*space && *space != ' ' && *space != '\t')
+        space++;
+    if (*space) {
+        *space = '\0';
+        char *a = space + 1;
+        while (*a == ' ' || *a == '\t')
+            a++;
+        if (*a) {
+            /* Trim trailing whitespace (incl. CR from CRLF lines). */
+            char *end = a + strlen(a) - 1;
+            while (end > a &&
+                   (*end == ' ' || *end == '\t' || *end == '\r'))
+                *end-- = '\0';
+            arg = a;
+        }
+    }
+
+    if (interp) *interp = start;
+    if (interp_arg) *interp_arg = arg;
+    return 0;
 }

@@ -435,11 +435,100 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* ---- Step 1: Load and parse ELF ---- */
+    /* ---- Step 0: Map the initial program to a host path ----
+     *
+     * In rooted mode the program the user passed is a GUEST path — the
+     * same namespace the guest's execve sees — but the ELF loader opens
+     * files on the host, so it needs the host path of the same file. In
+     * legacy mode the two are identical, so the passthrough below is a
+     * no-op. Everything that loads the file (elf_load,
+     * elf_map_segments, realpath) uses elf_host_path; everything that
+     * presents the program's identity to the guest (argv, proc title,
+     * /proc/PID/exe) keeps elf_path. */
+    char elf_host_path[LINUX_PATH_MAX];
+    if (hl_vfs_mode() == HL_FS_ROOTED) {
+        hl_vfs_resolve_t r;
+        int rc = hl_vfs_resolve_at(LINUX_AT_FDCWD, elf_path, 1, 0, &r);
+        if (rc < 0) {
+            fprintf(stderr, "hl: failed to resolve %s: %s\n",
+                    elf_path, strerror(-rc));
+            return 1;
+        }
+        snprintf(elf_host_path, sizeof(elf_host_path), "%s", r.host_path);
+    } else {
+        snprintf(elf_host_path, sizeof(elf_host_path), "%s", elf_path);
+    }
+
+    /* ---- Step 1: Load and parse ELF (or its shebang interpreter) ---- */
     elf_info_t elf_info;
-    if (elf_load(elf_path, &elf_info) < 0) {
-        fprintf(stderr, "hl: failed to load ELF: %s\n", elf_path);
-        return 1;
+    if (elf_load(elf_host_path, &elf_info) < 0) {
+        /* Not a valid ELF — try a shebang script, the way the kernel's
+         * binfmt_script does: the program that actually runs is the
+         * interpreter named on the first line. */
+        char shebang_buf[256];
+        const char *interp = NULL;
+        const char *interp_arg = NULL;
+        if (elf_parse_shebang(elf_host_path, shebang_buf,
+                              sizeof(shebang_buf), &interp, &interp_arg) < 0) {
+            fprintf(stderr, "hl: failed to load ELF: %s\n", elf_path);
+            return 1;
+        }
+        if (verbose)
+            fprintf(stderr, "hl: shebang in %s: interp=\"%s\" arg=\"%s\"\n",
+                    elf_path, interp, interp_arg ? interp_arg : "(none)");
+
+        /* The interpreter is a GUEST path too — resolve it the same way
+         * as the script itself (mirrors sys_execve). */
+        if (hl_vfs_mode() == HL_FS_ROOTED) {
+            hl_vfs_resolve_t ir;
+            if (hl_vfs_resolve_at(LINUX_AT_FDCWD, interp, 1, 0, &ir) < 0 ||
+                ir.is_virtual) {
+                fprintf(stderr, "hl: failed to resolve interpreter: %s\n",
+                        interp);
+                return 1;
+            }
+            snprintf(elf_host_path, sizeof(elf_host_path), "%s", ir.host_path);
+        } else {
+            snprintf(elf_host_path, sizeof(elf_host_path), "%s", interp);
+        }
+
+        /* Retarget the guest-visible identity at the interpreter:
+         * argv becomes [interp, arg?, script, original argv[1:]] and
+         * elf_path (title, /proc/PID/exe, rosetta) becomes interp —
+         * exactly what Linux presents after a shebang exec. */
+        {
+            int extra = 1 + (interp_arg ? 1 : 0);
+            const char **gargv = realloc(guest_argv,
+                                         (guest_argc + extra) *
+                                         sizeof(char *));
+            if (!gargv) {
+                fprintf(stderr, "hl: out of memory rebuilding guest argv\n");
+                return 1;
+            }
+            guest_argv = gargv;
+            for (int i = guest_argc - 1; i >= 0; i--)
+                guest_argv[i + extra] = guest_argv[i];
+            guest_argv[0] = strdup(interp);
+            if (interp_arg)
+                guest_argv[1] = strdup(interp_arg);
+            if (!guest_argv[0] || (interp_arg && !guest_argv[1])) {
+                fprintf(stderr, "hl: out of memory rebuilding guest argv\n");
+                return 1;
+            }
+            guest_argc += extra;
+            free((void *)elf_path);
+            elf_path = strdup(interp);
+            if (!elf_path) {
+                fprintf(stderr, "hl: out of memory\n");
+                return 1;
+            }
+        }
+
+        if (elf_load(elf_host_path, &elf_info) < 0) {
+            fprintf(stderr, "hl: failed to load ELF interpreter: %s\n",
+                    elf_path);
+            return 1;
+        }
     }
 
     if (verbose) {
@@ -586,7 +675,7 @@ int main(int argc, char **argv) {
      * the binary layout, then either reuses existing mappings or re-maps
      * via MAP_FIXED. Pre-mapping ensures correct /proc/self/maps output
      * and consistent binary data in guest memory. */
-    if (elf_map_segments(&elf_info, elf_path,
+    if (elf_map_segments(&elf_info, elf_host_path,
                          g.host_base, g.guest_size, elf_load_base) < 0) {
         fprintf(stderr, "hl: failed to map ELF segments\n");
         guest_destroy(&g);
@@ -621,10 +710,29 @@ int main(int argc, char **argv) {
      * dynamic linking internally (loading ld-linux-x86-64.so.2 etc.).
      * We only handle aarch64 interpreters here. */
     if (!need_rosetta && elf_info.interp_path[0] != '\0') {
-        /* Resolve interpreter path, applying sysroot if set */
+        /* Resolve the interpreter to a host path. In rooted mode the
+         * PT_INTERP path is a GUEST path, so it goes through the VFS
+         * like every other path (Step 0) — that makes the interpreter
+         * come from the guest root, the same as on Linux, and also works
+         * when there is no --sysroot at all. In legacy mode, apply the
+         * sysroot prefix as before. */
         char interp_resolved[LINUX_PATH_MAX];
-        elf_resolve_interp(sysroot, elf_info.interp_path,
-                       interp_resolved, sizeof(interp_resolved));
+        if (hl_vfs_mode() == HL_FS_ROOTED) {
+            hl_vfs_resolve_t ir;
+            int rc = hl_vfs_resolve_at(LINUX_AT_FDCWD, elf_info.interp_path,
+                                       1, 0, &ir);
+            if (rc < 0 || ir.is_virtual) {
+                fprintf(stderr, "hl: failed to resolve interpreter: %s\n",
+                        elf_info.interp_path);
+                guest_destroy(&g);
+                return 1;
+            }
+            snprintf(interp_resolved, sizeof(interp_resolved), "%s",
+                     ir.host_path);
+        } else {
+            elf_resolve_interp(sysroot, elf_info.interp_path,
+                           interp_resolved, sizeof(interp_resolved));
+        }
 
         if (verbose)
             fprintf(stderr, "hl: loading interpreter: %s\n", interp_resolved);
@@ -707,8 +815,8 @@ int main(int argc, char **argv) {
     /* Resolve ELF path early — needed by rosetta_prepare/finalize */
     char elf_realpath[LINUX_PATH_MAX];
     memset(elf_realpath, 0, sizeof(elf_realpath));
-    if (!realpath(elf_path, elf_realpath))
-        strncpy(elf_realpath, elf_path, sizeof(elf_realpath) - 1);
+    if (!realpath(elf_host_path, elf_realpath))
+        strncpy(elf_realpath, elf_host_path, sizeof(elf_realpath) - 1);
 
     if (need_rosetta) {
         if (rosetta_prepare(&g, elf_realpath, regions, &nregions,

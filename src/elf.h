@@ -133,6 +133,22 @@ int elf_map_segments(const elf_info_t *info, const char *path,
                      void *guest_base, uint64_t guest_size,
                      uint64_t load_base);
 
+/* Parse the shebang ("#!") line of a script, the way the Linux kernel
+ * does in binfmt_script: the program that actually runs is the
+ * interpreter named on the first line, with at most one optional
+ * argument.
+ *
+ * <script> is the HOST path of the script file. On success, returns 0
+ * and stores the interpreter path in *interp (pointing into <line>,
+ * NUL-terminated); *interp_arg points into <line> at the optional
+ * argument, or NULL if the line has none. The caller owns <line> and
+ * must keep it alive for as long as the returned pointers are used.
+ *
+ * Returns -ENOENT if the script cannot be opened, -ENOEXEC if it is
+ * not a shebang script (missing/empty interpreter). */
+int elf_parse_shebang(const char *script, char *line, size_t line_sz,
+                      const char **interp, const char **interp_arg);
+
 /* Resolve a PT_INTERP path against a sysroot directory.
  * Tries three strategies:
  *   1. sysroot + interp_path  (standard /lib/ld-musl-*.so.1)
