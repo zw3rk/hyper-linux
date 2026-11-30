@@ -1849,7 +1849,16 @@ int64_t sys_mknodat(guest_t *g, int dirfd, uint64_t path_gva,
         return 0;
     }
 
-    if (S_ISREG(mode) || (mode & S_IFMT) == 0) {
+    /* Regular files, and (level-0 fake) device nodes: create an
+     * empty file.  macOS denies mknod of real device nodes to
+     * non-root, and the guest is never root, so chr/blk/sock mknod
+     * calls are satisfied with a size-0 regular file: the path
+     * exists and the call succeeds, which is what rpm scriptlets
+     * and friends need (they do not re-check the node type).
+     * (In rooted mode /dev is a read-only virtual registry, so this
+     * fallback only fires for paths outside the virtual mounts.) */
+    if (S_ISREG(mode) || S_ISSOCK(mode) || S_ISCHR(mode) ||
+        S_ISBLK(mode) || (mode & S_IFMT) == 0) {
         int fd = openat(host_dirfd, host_path, O_CREAT | O_WRONLY | O_EXCL,
                         mode & 0777);
         if (fd < 0) return linux_errno();
