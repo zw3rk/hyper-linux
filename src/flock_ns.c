@@ -334,3 +334,94 @@ int hl_flock_set(int guest_fd, int linux_op)
     return rc;
 }
 
+/* Parent side of fork: snapshot every guest fd slot that owns a
+ * sidecar description — a lock held on it, or a description left
+ * open after a LOCK_UN (the lock state is the kernel's; what the
+ * child must share is the description's identity).  The child gets a
+ * reference to each sidecar fd itself (out_fds, received by
+ * SCM_RIGHTS): that shares the parent's open file description, so
+ * the child's reference acts on the same kernel lock entity — Linux
+ * fork() shares the struct file exactly this way (one lock entity,
+ * COW fd tables), and the child's later flock(2) on the slot
+ * downgrades or releases the shared lock as Linux would.
+ *
+ * This snapshots fd numbers only: once fd_lock drops, a concurrent
+ * close can retire a sidecar and recycle its number, so the caller
+ * dup()s out_fds[] in the same critical section and sends the dups
+ * (the parent's original fds stay the slot's).  *out_native carries
+ * the process's degraded-mode decision (see the file header) so the
+ * child makes the same call instead of re-probing.  Caller holds
+ * fd_lock; returns the number of records (at most max). */
+int hl_flock_fork_export(hl_flock_export_t *out, int *out_fds,
+                         int *out_native, int max)
+{
+    int n = 0;
+
+    *out_native = s_native_mode;
+    for (int fd = 0; fd < FD_TABLE_SIZE && n < max; fd++) {
+        flock_group_t *group = group_get(fd, 0);
+        if (!group || group->sidecar < 0)
+            continue;
+        out[n].dev = group->dev;
+        out[n].ino = group->ino;
+        out[n].l_type = group->type;
+        out[n].guest_fd = fd;
+        out_fds[n] = group->sidecar;
+        n++;
+    }
+    return n;
+}
+
+/* Child side of fork: adopt the sidecar fd references the parent
+ * passed (sc_fds, received by SCM_RIGHTS in record order) into the
+ * matching guest slots.  Nothing is re-taken: a shared open file
+ * description already carries the parent's kernel lock state, so the
+ * child's next flock(2) on the slot acts on the entity the parent
+ * locked.  A reference whose slot is closed (or, defensively,
+ * already owns a sidecar) is dropped — closing it releases the
+ * kernel lock only if it was the description's last reference,
+ * exactly what the parent's close of the slot would have done on
+ * Linux.  Caller holds no locks; takes fd_lock per record. */
+void hl_flock_fork_import(const hl_flock_export_t *recs,
+                          const int *sc_fds, int n)
+{
+    for (int r = 0; r < n; r++) {
+        const hl_flock_export_t *rec = &recs[r];
+        int fd = rec->guest_fd;
+        int sc = sc_fds[r];
+        int keep = 0;
+
+        pthread_mutex_lock(&fd_lock);
+        if (fd >= 0 && fd < FD_TABLE_SIZE &&
+            fd_table[fd].type != FD_CLOSED &&
+            !group_get(fd, 0)) {
+            flock_group_t *group = group_get(fd, 1);
+            if (group) {
+                group->sidecar = sc;
+                group->dev = rec->dev;
+                group->ino = rec->ino;
+                group->type = (enum slot_lock)rec->l_type;
+                keep = 1;
+            }
+        }
+        pthread_mutex_unlock(&fd_lock);
+        if (!keep)
+            close(sc);   /* drop the received reference */
+    }
+}
+
+/* Child side of fork: adopt the parent's degraded-mode decision (see
+ * the file header — a degraded process locked with native flock(2) on
+ * the real inode, so its child must lock there too; the two modes
+ * store lock state in different places).  Never retry the sidecar
+ * directory, and do not repeat the warning the parent already
+ * printed.  Caller holds no locks. */
+void hl_flock_fork_native_mode(int native)
+{
+    if (!native)
+        return;
+    pthread_mutex_lock(&fd_lock);
+    s_native_mode = LOCK_MODE_NATIVE;
+    s_dir_state = LOCK_DIR_FAILED;
+    pthread_mutex_unlock(&fd_lock);
+}

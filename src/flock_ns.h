@@ -29,6 +29,21 @@
 
 #include <stdint.h>
 
+/* One inherited flock(2) state: the guest file (dev,ino) the
+ * parent's sidecar description stands in for, the lock type held on
+ * it (0 after a LOCK_UN — the description is still open and shared),
+ * and the parent's guest fd slot that owns it.  Sent to fork children
+ * (IPC v8) alongside a reference to the sidecar fd itself — SCM_RIGHTS
+ * shares the parent's open file description, so the child inherits
+ * the kernel lock state as Linux fork() would (one lock entity, COW
+ * fd tables). */
+typedef struct {
+    uint64_t dev;
+    uint64_t ino;
+    int32_t l_type;     /* Linux LOCK_SH/LOCK_EX held; 0 = none */
+    int32_t guest_fd;   /* the guest fd slot that owns the sidecar */
+} hl_flock_export_t;
+
 /* Handle guest flock(2): guest fd + Linux flock op (LOCK_SH/EX/UN,
  * LOCK_NB).  Returns 0 or negative Linux errno. */
 int hl_flock_set(int guest_fd, int linux_op);
@@ -44,5 +59,34 @@ void hl_flock_fd_released(int guest_fd);
  * Caller must hold fd_lock; the dst slot must already be allocated
  * (and freshly cleared). */
 void hl_flock_dup(int src_fd, int dst_fd);
+
+/* Parent side of fork: snapshot every guest fd slot that owns a
+ * sidecar description (a lock held, or a description left open after
+ * a LOCK_UN) — at most one record per slot, pass FD_TABLE_SIZE as
+ * max.  out_fds[i] receives the sidecar fd for record i (the caller
+ * dup()s it in the same fd_lock section and passes the dup to the
+ * child by SCM_RIGHTS, which shares the open file description);
+ * *out_native receives the process's degraded-mode decision.  Caller
+ * must hold fd_lock.  Returns the number of records written. */
+int hl_flock_fork_export(hl_flock_export_t *out, int *out_fds,
+                         int *out_native, int max);
+
+/* Child side of fork: adopt the sidecar fd references the parent
+ * passed — sc_fds[i] is the SCM_RIGHTS reference for record i,
+ * received in the same order.  A shared open file description
+ * already carries the parent's kernel lock state, so no lock is
+ * re-taken.  A reference whose slot is closed (or already owns a
+ * sidecar) is dropped.  Caller holds no locks. */
+void hl_flock_fork_import(const hl_flock_export_t *recs,
+                          const int *sc_fds, int n);
+
+/* Child side of fork: adopt the parent's degraded-mode decision
+ * (native macOS flock(2) on the real inode, 1; sidecar mode, 0) —
+ * the two modes store lock state in different places, so parent and
+ * child must agree on where a file's locks live.  When native is
+ * set, the sidecar directory is never retried and the one-time
+ * warning (already printed by the parent) is not repeated.
+ * Caller holds no locks. */
+void hl_flock_fork_native_mode(int native);
 
 #endif /* FLOCK_NS_H */

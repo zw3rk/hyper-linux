@@ -21,6 +21,7 @@
 #include "syscall_shm.h"     /* hl_shm_fork_export/import */
 #include "futex.h"           /* futex_wake_one */
 #include "fd_object.h"
+#include "flock_ns.h"
 #include "audio_oss.h"
 #include "audio.h"           /* hl_audio_backend_name */
 #include "vfs.h"
@@ -47,7 +48,7 @@
 /* Magic values for IPC frame delimiters */
 #define IPC_MAGIC_HEADER  0x484C464BU  /* "HLFK" */
 #define IPC_MAGIC_SENTINEL 0x484C4F4BU /* "HLOK" */
-#define IPC_VERSION       7            /* v7: recreate kqueue-backed epoll fds */
+#define IPC_VERSION       8            /* v8: transfer flock(2) sidecar state — the degraded-mode decision, per-slot records, and the sidecar fd references (SCM_RIGHTS: the child shares the parent's open file descriptions, as Linux fork() does) */
 #define IPC_FD_HAS_OBJECT 1            /* ipc_fd_entry_t.pad: synthetic open-file follows */
 #define IPC_FD_RECREATE_EPOLL 2        /* ipc_fd_entry_t.pad: epoll state follows */
 
@@ -873,6 +874,74 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
         proc_set_shim(shim, shim_size);
         /* Note: shim memory is leaked intentionally -- it must outlive the
          * process since proc_set_shim stores a pointer, not a copy. */
+    }
+
+    /* Step 6e: Read flock(2) sidecar state (IPC v8): the parent's
+     * degraded-mode decision, then one record per guest fd slot that
+     * owns a sidecar description (the fd table, step 5, is already
+     * restored), then — when there are records — the sidecar fd
+     * references themselves, in one SCM_RIGHTS batch.  SCM_RIGHTS
+     * shares the parent's open file descriptions, so the child
+     * inherits the parent's flock(2) locks as Linux fork() does (one
+     * lock entity, COW fd tables); hl_flock_fork_import() adopts
+     * them into the slots, no lock is re-taken. */
+    {
+        int native = 0;
+        uint32_t nflock = 0;
+        hl_flock_export_t *recs = NULL;
+        int *sc_fds = NULL;
+        int received = 0;
+
+        if (ipc_read_all(ipc_fd, &native, sizeof(native)) < 0 ||
+            ipc_read_all(ipc_fd, &nflock, sizeof(nflock)) < 0 ||
+            nflock > FD_TABLE_SIZE) {
+            fprintf(stderr, "hl: fork-child: bad flock state "
+                    "(native %d, nflock %u)\n", native, nflock);
+            goto err_flock_child;
+        }
+        if (nflock > 0) {
+            recs = calloc(nflock, sizeof(hl_flock_export_t));
+            sc_fds = calloc(nflock, sizeof(int));
+            if (!recs || !sc_fds) {
+                fprintf(stderr,
+                        "hl: fork-child: flock state alloc failed\n");
+                goto err_flock_child;
+            }
+            for (uint32_t fi = 0; fi < nflock; fi++) {
+                if (ipc_read_all(ipc_fd, &recs[fi],
+                                 sizeof(hl_flock_export_t)) < 0) {
+                    fprintf(stderr,
+                            "hl: fork-child: flock record read failed\n");
+                    goto err_flock_child;
+                }
+            }
+            /* One recv: the parent sends the sidecar dups in a single
+             * SCM_RIGHTS batch (see the parent side below). */
+            if (recv_fds(ipc_fd, sc_fds, (int)nflock, &received) < 0 ||
+                received != (int)nflock) {
+                fprintf(stderr, "hl: fork-child: flock fd transfer "
+                        "failed (received %d, expected %u)\n",
+                        received, nflock);
+                for (int fi = 0; fi < received; fi++)
+                    close(sc_fds[fi]);
+                received = 0;
+                goto err_flock_child;
+            }
+        }
+        hl_flock_fork_native_mode(native);
+        hl_flock_fork_import(recs, sc_fds, (int)nflock);
+        free(recs);
+        free(sc_fds);
+        goto done_flock_child;
+    err_flock_child:
+        for (int fi = 0; fi < received; fi++)
+            close(sc_fds[fi]);
+        free(recs);
+        free(sc_fds);
+        guest_destroy(&g);
+        return 1;
+    done_flock_child:
+        ;
     }
 
     /* Step 7: Read sentinel */
@@ -2159,6 +2228,86 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
             close(ipc_sock);
             return -LINUX_ENOMEM;
         }
+    }
+
+    /* IPC v8: flock(2) sidecar state (see flock_ns.h): the
+     * degraded-mode decision, one record per guest fd slot that owns
+     * a sidecar description (at most FD_TABLE_SIZE), and — when
+     * there are records — the sidecar fd references themselves, in
+     * one SCM_RIGHTS batch.  SCM_RIGHTS shares the parent's open
+     * file descriptions with the child (Linux fork() semantics: one
+     * lock entity, COW fd tables); the parent keeps its own fds. */
+    {
+        hl_flock_export_t *flock_buf =
+            calloc(FD_TABLE_SIZE, sizeof(hl_flock_export_t));
+        int *flock_fds = calloc(FD_TABLE_SIZE, sizeof(int));
+        int *flock_dups = calloc(FD_TABLE_SIZE, sizeof(int));
+        int native = 0;
+        uint32_t nflock_u32;
+        int nflock = 0;
+
+        if (!flock_buf || !flock_fds || !flock_dups)
+            goto err_flock;
+        /* Snapshot and dup in one critical section: once fd_lock
+         * drops, a concurrent close can retire a sidecar and recycle
+         * its number — the dups hold the open file descriptions
+         * alive until the send completes. */
+        pthread_mutex_lock(&fd_lock);
+        nflock = hl_flock_fork_export(flock_buf, flock_fds, &native,
+                                      FD_TABLE_SIZE);
+        if (nflock > 0) {
+            for (int fi = 0; fi < nflock; fi++)
+                flock_dups[fi] = dup(flock_fds[fi]);
+            for (int fi = 0; fi < nflock; fi++) {
+                if (flock_dups[fi] < 0) {
+                    /* Host fd exhaustion: no flock state crosses
+                     * this fork (best effort — the same policy the
+                     * guest fd table above applies to its dups). */
+                    for (int fj = 0; fj < fi; fj++)
+                        close(flock_dups[fj]);
+                    free(flock_dups);
+                    flock_dups = NULL;
+                    nflock = 0;
+                    break;
+                }
+            }
+        }
+        pthread_mutex_unlock(&fd_lock);
+        nflock_u32 = (uint32_t)nflock;
+        if (ipc_write_all(ipc_sock, &native, sizeof(native)) < 0 ||
+            ipc_write_all(ipc_sock, &nflock_u32, sizeof(nflock_u32)) < 0)
+            goto err_flock;
+        for (int fi = 0; fi < nflock; fi++) {
+            if (ipc_write_all(ipc_sock, &flock_buf[fi],
+                              sizeof(hl_flock_export_t)) < 0)
+                goto err_flock;
+        }
+        if (nflock > 0 &&
+            send_fds(ipc_sock, flock_dups, nflock) < 0) {
+            fprintf(stderr, "hl: clone: failed to send flock sidecar "
+                    "fds via SCM_RIGHTS\n");
+            goto err_flock;
+        }
+        if (flock_dups) {
+            for (int fi = 0; fi < nflock; fi++)
+                close(flock_dups[fi]);
+        }
+        free(flock_buf);
+        free(flock_fds);
+        free(flock_dups);
+        goto done_flock;
+    err_flock:
+        if (flock_dups) {
+            for (int fi = 0; fi < nflock; fi++)
+                close(flock_dups[fi]);
+        }
+        free(flock_buf);
+        free(flock_fds);
+        free(flock_dups);
+        close(ipc_sock);
+        return -LINUX_ENOMEM;
+    done_flock:
+        ;
     }
 
     /* Sentinel */
