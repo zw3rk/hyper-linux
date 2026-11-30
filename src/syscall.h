@@ -163,10 +163,10 @@
 #define SYS_llistxattr      12
 #define SYS_removexattr     14
 #define SYS_lremovexattr    15
-#define SYS_fgetxattr       16
+#define SYS_fgetxattr       10
 #define SYS_fsetxattr       7
 #define SYS_flistxattr      13
-#define SYS_fremovexattr    18
+#define SYS_fremovexattr    16
 /* chroot */
 #define SYS_chroot          51
 /* network batch I/O */
@@ -290,6 +290,7 @@ typedef struct {
 #define LINUX_EOWNERDEAD   130
 /* Additional errno values needed for complete macOS→Linux mapping */
 #define LINUX_ENOMSG       42   /* No message of desired type */
+#define LINUX_ENODATA      61   /* No data available */
 #define LINUX_ENOLINK      67   /* Link has been severed */
 #define LINUX_EPROTO       71   /* Protocol error */
 #define LINUX_EMULTIHOP    72   /* Multihop attempted */

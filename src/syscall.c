@@ -399,6 +399,7 @@ int64_t linux_errno(void) {
     case ESTALE:       return -LINUX_ESTALE;       /* mac 70 → linux 116 */
     /* Additional macOS-specific errno values that diverge from Linux */
     case ENOMSG:       return -LINUX_ENOMSG;       /* mac 91 → linux 42 */
+    case ENOATTR:      return -LINUX_ENODATA;      /* mac 93 → linux 61 */
     case EILSEQ:       return -LINUX_EILSEQ;       /* mac 92 → linux 84 */
     case EHOSTDOWN:    return -LINUX_EHOSTDOWN;    /* mac 64 → linux 112 */
     case EMULTIHOP:    return -LINUX_EMULTIHOP;    /* mac 95 → linux 72 */
