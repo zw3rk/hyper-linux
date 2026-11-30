@@ -484,6 +484,8 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
      * closes the rename-swap TOCTOU that string+realpath checking could not
      * (H5). Set in the non-virtual mount branch below. */
     int beneath_rootfd = -1;
+    int bound_account_file = strcmp(path, "/etc/passwd") == 0 ||
+                             strcmp(path, "/etc/group") == 0;
 
     /* O_CREAT|O_EXCL never follows a final symlink on Linux: the point of
      * O_EXCL is that an existing name — symlink included — fails with
@@ -501,7 +503,8 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
             /* Absolute nix-store / loader paths often fall outside binds.
              * Fall back to --sysroot basename resolution so dynamic
              * binaries (e.g. xmms) can open libgtk-1.2.so.0 etc. */
-            if (path[0] == '/' && !create_mode && !hl_vfs_chrooted()) {
+            if (path[0] == '/' && !create_mode && !hl_vfs_chrooted() &&
+                !bound_account_file) {
                 const char *sr = resolve_sysroot_path(path, sysroot_buf,
                                                       sizeof(sysroot_buf));
                 if (sr != path) {
@@ -546,6 +549,9 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
         if (r.mount && (r.mount->flags & (HL_MOUNT_RO | HL_MOUNT_VIRTUAL)) &&
             (linux_flags & (LINUX_O_WRONLY | LINUX_O_RDWR | LINUX_O_CREAT)))
             return -LINUX_EROFS;
+        bound_account_file |=
+            strcmp(r.guest_abs, "/etc/passwd") == 0 ||
+            strcmp(r.guest_abs, "/etc/group") == 0;
         /* Open beneath the mount's canonical root, expressing the path
          * relative to it, so the kernel enforces containment atomically. */
         if (r.mount && r.mount->host_path[0]) {
@@ -588,7 +594,8 @@ do_open:
     int open_errno = errno;
     if (beneath_rootfd >= 0) { close(beneath_rootfd); beneath_rootfd = -1; }
     /* Rooted miss that looked like a host path: try sysroot basename. */
-    if (host_fd < 0 && path[0] == '/' && !create_mode && !hl_vfs_chrooted()) {
+    if (host_fd < 0 && path[0] == '/' && !create_mode && !hl_vfs_chrooted() &&
+        !bound_account_file) {
         const char *sr = resolve_sysroot_path(path, sysroot_buf,
                                               sizeof(sysroot_buf));
         if (sr != path) {

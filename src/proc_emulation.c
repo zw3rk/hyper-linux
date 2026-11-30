@@ -690,6 +690,18 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
         return proc_synthetic_fd(buf, off);
     }
 
+    if (hl_vfs_mode() == HL_FS_ROOTED &&
+        (strcmp(path, "/etc/passwd") == 0 ||
+         strcmp(path, "/etc/group") == 0)) {
+        hl_vfs_resolve_t resolved;
+        int rc = hl_vfs_resolve_at(LINUX_AT_FDCWD, path, 0, 0, &resolved);
+        if (hl_vfs_chrooted() ||
+            (resolved.mount && !(resolved.mount->flags & HL_MOUNT_VIRTUAL)))
+            return -2;
+        if (rc < 0 && rc != -LINUX_ENOENT)
+            return -2;
+    }
+
     /* /etc/passwd -> synthetic passwd with root + current user */
     if (strcmp(path, "/etc/passwd") == 0) {
         char buf[512];
