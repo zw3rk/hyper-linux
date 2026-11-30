@@ -658,6 +658,59 @@ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
         if (need < 0 || (size_t)need >= sizeof(out->host_path))
             return -LINUX_ENAMETOOLONG;
 
+        char walk[HL_VFS_PATH_MAX];
+        snprintf(walk, sizeof(walk), "%s", out->host_path);
+        size_t host_start = strlen(walk) - strlen(suffix);
+        size_t guest_start = (size_t)(suffix - out->guest_abs);
+        char *component = walk + host_start;
+        int restart = 0;
+        while (*component) {
+            char *end = strchr(component, '/');
+            if (!end) end = walk + strlen(walk);
+            char separator = *end;
+            *end = '\0';
+            struct stat st;
+            if (lstat(walk, &st) < 0) {
+                int saved = errno;
+                *end = separator;
+                if (saved != ENOENT && saved != ENOTDIR) {
+                    errno = saved;
+                    return linux_errno();
+                }
+                break;
+            }
+            if (S_ISLNK(st.st_mode) && (separator || follow_final_symlink)) {
+                char linkbuf[HL_VFS_PATH_MAX];
+                ssize_t nr = readlink(walk, linkbuf, sizeof(linkbuf) - 1);
+                if (nr < 0) return linux_errno();
+                if (nr == sizeof(linkbuf) - 1) return -LINUX_ENAMETOOLONG;
+                linkbuf[nr] = '\0';
+                size_t guest_end = guest_start + (size_t)(end - walk) - host_start;
+                char gparent[HL_VFS_PATH_MAX], target[HL_VFS_PATH_MAX];
+                memcpy(gparent, out->guest_abs, guest_end);
+                gparent[guest_end] = '\0';
+                char *gs = strrchr(gparent, '/');
+                if (gs && gs != gparent) *gs = '\0';
+                else snprintf(gparent, sizeof(gparent), "/");
+                prc = rooted_path(target, root, gparent, linkbuf);
+                if (prc < 0) return prc;
+                char next[HL_VFS_PATH_MAX];
+                need = snprintf(next, sizeof(next), "%s%s", target,
+                                out->guest_abs + guest_end);
+                if (need < 0 || (size_t)need >= sizeof(next))
+                    return -LINUX_ENAMETOOLONG;
+                if (normalize_guest(next) < 0) return -LINUX_EINVAL;
+                snprintf(out->guest_abs, sizeof(out->guest_abs), "%s", next);
+                links++;
+                restart = 1;
+                break;
+            }
+            *end = separator;
+            if (!separator) break;
+            component = end + 1;
+        }
+        if (restart) continue;
+
         /* Parent + leaf */
         char *slash = strrchr(out->host_path, '/');
         if (slash && slash != out->host_path) {
@@ -670,22 +723,7 @@ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
             snprintf(out->leaf, sizeof(out->leaf), "%s", out->host_path);
         }
 
-        /* Containment check.
-         *
-         * host_path is built by string concatenation, and only the FINAL
-         * component is inspected for symlinks below — every interior
-         * component is resolved by the host kernel with host semantics. A
-         * symlink planted inside a bind (the guest can create one itself
-         * via symlinkat) therefore escaped the mount entirely:
-         *   ln -s / esc && cat /home/user/esc/etc/passwd
-         * read the host's /etc/passwd.
-         *
-         * Canonicalize the parent directory and require it to stay inside
-         * the mount root. The parent is used rather than the full path so
-         * that creating a new leaf still works. Mount roots are themselves
-         * canonicalized in hl_vfs_add_bind(), so this is a plain prefix
-         * test. A parent that does not exist yet cannot have been
-         * subverted, so a realpath() failure is not treated as an escape. */
+        /* Recheck containment after walking guest symlinks. */
         if (!path_within_mount(out->host_path, out->host_parent, m->host_path)) {
             out->phase = 3; /* containment */
             if (hl_trace_on(HL_TRACE_FS))
@@ -695,28 +733,6 @@ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
             return -LINUX_EACCES;
         }
 
-        struct stat st;
-        if (lstat(out->host_path, &st) == 0 && S_ISLNK(st.st_mode)) {
-            /* The caller wants the link itself, not its target: readlink,
-             * lstat, unlink, rename, symlink, O_NOFOLLOW. Stop here and
-             * return the link's own path. Following it here made `rm link`
-             * delete the target and readlink() fail with EINVAL. */
-            if (!follow_final_symlink)
-                break;
-            char linkbuf[HL_VFS_PATH_MAX];
-            ssize_t nr = readlink(out->host_path, linkbuf, sizeof(linkbuf) - 1);
-            if (nr < 0) return -LINUX_EIO;
-            linkbuf[nr] = '\0';
-            char gparent[HL_VFS_PATH_MAX];
-            snprintf(gparent, sizeof(gparent), "%s", out->guest_abs);
-            char *gs = strrchr(gparent, '/');
-            if (gs && gs != gparent) *gs = '\0';
-            else snprintf(gparent, sizeof(gparent), "/");
-            prc = rooted_path(out->guest_abs, root, gparent, linkbuf);
-            if (prc < 0) return prc;
-            links++;
-            continue;
-        }
         break;
     }
     if (links >= HL_VFS_MAX_SYMLINKS) return -LINUX_ELOOP;
