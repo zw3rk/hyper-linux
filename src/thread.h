@@ -142,6 +142,7 @@ int thread_active_count(void);
  * (GUEST_IPA_BASE + SHIM_DATA_BASE + 2MB) is the main thread's SP_EL1;
  * each subsequent thread subtracts 4KB. Returns the IPA, or 0 on failure. */
 uint64_t thread_alloc_sp_el1(void);
+void thread_free_sp_el1(uint64_t sp);
 
 /* Iterate over all active threads, calling fn(entry, ctx) for each.
  * Holds the thread table lock during iteration. */

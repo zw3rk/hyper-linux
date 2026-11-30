@@ -13,6 +13,7 @@
 #include "syscall_internal.h" /* fd_table, FD_TABLE_SIZE */
 #include "syscall.h"         /* FD_CLOSED, FD_STDIO, LINUX_O_CLOEXEC, etc. */
 #include "guest.h"           /* guest_t, guest_reset, guest_build_page_tables, etc. */
+#include "fork_ipc.h"
 #include "elf.h"             /* elf_load, elf_map_segments */
 #include "syscall_signal.h"  /* signal_reset_for_exec */
 #include "stack.h"           /* build_linux_stack */
@@ -179,18 +180,24 @@ int64_t sys_execve(hv_vcpu_t vcpu, guest_t *g,
             new_argv[ni++] = argv[i];
         new_argv[ni] = NULL;
 
-        /* Copy new argv into argv_buf for the recursive call */
+        char *new_buf = malloc(STR_BUF_SIZE);
+        if (!new_buf) {
+            free(argv_buf); free(envp_buf);
+            return -LINUX_ENOMEM;
+        }
         size_t buf_off = 0;
         for (int i = 0; i < ni; i++) {
             size_t len = strlen(new_argv[i]);
             if (buf_off + len + 1 > STR_BUF_SIZE) {
-                free(argv_buf); free(envp_buf);
+                free(new_buf); free(argv_buf); free(envp_buf);
                 return -LINUX_E2BIG;
             }
-            memcpy(argv_buf + buf_off, new_argv[i], len + 1);
-            argv[i] = argv_buf + buf_off;
+            memcpy(new_buf + buf_off, new_argv[i], len + 1);
+            argv[i] = new_buf + buf_off;
             buf_off += len + 1;
         }
+        free(argv_buf);
+        argv_buf = new_buf;
         argv[ni] = NULL;
         argc = ni;
 
@@ -282,6 +289,11 @@ int64_t sys_execve(hv_vcpu_t vcpu, guest_t *g,
             free(argv_buf); free(envp_buf);
             return -LINUX_ENOEXEC;
         }
+    }
+
+    if (fork_vfork_detach(g) < 0) {
+        free(argv_buf); free(envp_buf);
+        return -LINUX_ENOMEM;
     }
 
     /* === POINT OF NO RETURN ===

@@ -37,18 +37,49 @@
 #include <spawn.h>
 #include <sys/spawn.h>          /* POSIX_SPAWN_CLOEXEC_DEFAULT (macOS extension) */
 #include <sys/mman.h>
+#include <sys/clonefile.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <dirent.h>             /* fdopendir, for DIR* reconstruction in child */
 #include <sys/wait.h>
 #include <mach-o/dyld.h>
 
+static int vfork_notify_fd = -1;
+static int vfork_shared = 0;
+
+static int fork_clone_backing(int fd) {
+    char dir[] = "/tmp/hl-fork-XXXXXX";
+    if (!mkdtemp(dir)) return -1;
+    char path[sizeof(dir) + 8];
+    snprintf(path, sizeof(path), "%s/clone", dir);
+    int result = -1;
+    if (fclonefileat(fd, AT_FDCWD, path, 0) == 0) {
+        result = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        if (unlink(path) < 0)
+            fprintf(stderr, "hl: failed to remove fork snapshot %s: %s\n",
+                    path, strerror(errno));
+    }
+    if (rmdir(dir) < 0)
+        fprintf(stderr, "hl: failed to remove fork snapshot dir %s: %s\n",
+                dir, strerror(errno));
+    return result;
+}
+
+int fork_vfork_detach(guest_t *g) {
+    if (vfork_notify_fd < 0) return 0;
+    if (vfork_shared && guest_detach_vfork(g) < 0) return -1;
+    close(vfork_notify_fd);
+    vfork_notify_fd = -1;
+    vfork_shared = 0;
+    return 0;
+}
+
 /* ---------- IPC Protocol for fork ---------- */
 
 /* Magic values for IPC frame delimiters */
 #define IPC_MAGIC_HEADER  0x484C464BU  /* "HLFK" */
 #define IPC_MAGIC_SENTINEL 0x484C4F4BU /* "HLOK" */
-#define IPC_VERSION       8            /* v8: transfer flock(2) sidecar state — the degraded-mode decision, per-slot records, and the sidecar fd references (SCM_RIGHTS: the child shares the parent's open file descriptions, as Linux fork() does) */
+#define IPC_VERSION       9  /* v9: shared vfork and cloned fork backing */
 #define IPC_FD_HAS_OBJECT 1            /* ipc_fd_entry_t.pad: synthetic open-file follows */
 #define IPC_FD_RECREATE_EPOLL 2        /* ipc_fd_entry_t.pad: epoll state follows */
 
@@ -57,7 +88,7 @@ typedef struct {
     uint32_t magic;
     uint32_t version;        /* Protocol version for forward compatibility */
     uint32_t ipa_bits;       /* IPA width for HVF VM (e.g., 36, 40, 48) */
-    uint32_t has_shm;        /* Non-zero: shm fd follows (COW fork path) */
+    uint32_t has_shm;        /* 1: private snapshot, 2: shared vfork backing */
     int64_t  child_pid;
     int64_t  parent_pid;
     /* Guest state */
@@ -72,7 +103,7 @@ typedef struct {
     uint64_t ttbr0;
     /* Rosetta state (v3+) */
     uint32_t is_rosetta;     /* Non-zero when running x86_64 via rosetta */
-    uint32_t pad;
+    uint32_t vfork;
     uint64_t ttbr1;          /* TTBR1 value for kernel VA page tables */
     uint64_t kbuf_gpa;       /* GPA of kernel VA buffer in primary region */
     uint64_t mmap_rx_next;   /* RX mmap high-water mark */
@@ -333,9 +364,7 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
     guest_t g;
 
     if (hdr.has_shm) {
-        /* COW fork: receive shm fd via SCM_RIGHTS, then map MAP_PRIVATE.
-         * This gives us an instant copy-on-write snapshot of the parent's
-         * entire guest memory — no region enumeration or byte copying. */
+        /* Receive either a cloned fork backing or shared vfork backing. */
         int shm_fd = -1;
         int shm_count = 0;
         if (recv_fds(ipc_fd, &shm_fd, 1, &shm_count) < 0 || shm_count != 1) {
@@ -343,13 +372,15 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
             close(ipc_fd);
             return 1;
         }
-        if (guest_init_from_shm(&g, shm_fd, hdr.guest_size, hdr.ipa_bits) < 0) {
+        if (guest_init_from_shm(&g, shm_fd, hdr.guest_size, hdr.ipa_bits,
+                                1) < 0) {
             fprintf(stderr, "hl: fork-child: guest_init_from_shm failed\n");
             close(ipc_fd);
             return 1;
         }
         if (verbose)
-            fprintf(stderr, "hl: fork-child: COW fork via shm fd\n");
+            fprintf(stderr, "hl: fork-child: file-backed %s\n",
+                    hdr.has_shm == 2 ? "vfork" : "fork");
     } else {
         /* Legacy path: allocate fresh guest memory and receive regions */
         if (guest_init(&g, hdr.guest_size, hdr.ipa_bits, (int)hdr.is_rosetta) < 0) {
@@ -953,8 +984,11 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
         return 1;
     }
 
-    /* Close IPC socket */
-    close(ipc_fd);
+    if (hdr.vfork) {
+        vfork_notify_fd = ipc_fd;
+        vfork_shared = hdr.has_shm == 2;
+    }
+    else close(ipc_fd);
 
     /* Step 8: Create vCPU and set up registers */
     hv_vcpu_t vcpu;
@@ -1025,17 +1059,11 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
      * altstack are properly restored to the thread entry. */
     signal_set_state(&sig);
 
-    /* The [vvar] time page is written only by the vDSO publisher thread,
-     * which does not exist in a fork child (threads are not inherited). The
-     * COW child maps the backing file MAP_PRIVATE, so it never sees the
-     * parent's updates either — its clock_gettime()/gettimeofday() would be
-     * frozen at the fork instant forever, and the guest takes the vDSO fast
-     * path because the inherited page still carries a valid version stamp.
-     * Re-establish the page and restart the publisher here. vdso_build()
-     * also covers the legacy IPC copy path, which never transferred the
-     * [vdso]/[vvar] pages at all. */
-    vdso_build(&g);
-    vdso_publisher_start(&g);
+    /* A vfork child shares the parent's vvar until exec or exit. */
+    if (hdr.has_shm != 2) {
+        vdso_build(&g);
+        vdso_publisher_start(&g);
+    }
 
     if (verbose)
         fprintf(stderr, "hl: fork-child: entering vCPU loop\n");
@@ -1602,10 +1630,18 @@ static void *vm_clone_thread_run(void *arg) {
  * a decode thread from a worker. Large arrays are heap-allocated below. */
 __attribute__((noinline))
 static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+                              uint64_t child_stack, uint64_t child_sp_el1,
                               int verbose) {
     /* We only support fork-like clone (SIGCHLD) and posix_spawn-like
      * clone (CLONE_VM|CLONE_VFORK|SIGCHLD) */
     int is_vfork = (flags & LINUX_CLONE_VFORK) != 0;
+    int shared_vfork = is_vfork && (flags & LINUX_CLONE_VM);
+    if (is_vfork && (flags & ~(LINUX_CLONE_VM | LINUX_CLONE_VFORK | 0xffULL)))
+        return -LINUX_EINVAL;
+    if (is_vfork && vfork_notify_fd >= 0)
+        return -LINUX_ENOSYS;
+    if (shared_vfork && (g->shm_fd < 0 || g->is_rosetta))
+        return -LINUX_ENOSYS;
 
     if (verbose)
         fprintf(stderr, "hl: clone(flags=0x%llx, vfork=%d)\n",
@@ -1696,31 +1732,14 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
 
     /* Step 5: Serialize state to child */
 
-    /* Determine if we can use the COW (shm) fast path.
-     * If shm_fd >= 0, we freeze a snapshot via MAP_PRIVATE and send the
-     * shm fd to the child. Otherwise fall back to region-by-region copy. */
-    /* Use COW fork when the guest has file-backed shared memory.
-     * Disabled for rosetta (x86_64) mode: rosetta's JIT runtime maintains
-     * process-local state (TLS, code caches, slab allocators) that can't
-     * survive a snapshot — the child's rosetta would resume with the parent's
-     * stale JIT state, causing corrupted translations. The legacy IPC path
-     * copies only semantic memory regions, allowing rosetta to reinitialize
-     * its JIT cleanly in the child. */
-    int use_shm = (g->shm_fd >= 0) && !g->is_rosetta;
-
-    /* Note: we do NOT remap the parent to MAP_PRIVATE here. The parent
-     * stays on MAP_SHARED — its vCPU continues writing to the shared file.
-     * The child maps MAP_PRIVATE, getting a COW snapshot.
-     *
-     * This is safe because: the IPC is synchronous — the child maps
-     * MAP_PRIVATE before the parent's vCPU resumes. After that, the
-     * child's COW pages are frozen (child writes are private, parent
-     * writes to MAP_SHARED don't affect COW'd child pages).
-     *
-     * We previously tried remapping the parent to MAP_PRIVATE here, but
-     * that breaks HVF: hv_vm_map caches the host VA→PA mapping, and
-     * MAP_FIXED remap invalidates it. The parent's vCPU then reads stale
-     * memory, causing corrupted syscall data (EFAULT on writev). */
+    /* Normal forks use a COW file clone; vfork shares the parent's backing. */
+    int snapshot_fd = -1;
+    if (!is_vfork && g->shm_fd >= 0 && !g->is_rosetta) {
+        snapshot_fd = fork_clone_backing(g->shm_fd);
+        if (snapshot_fd < 0 && verbose)
+            fprintf(stderr, "hl: clone: backing clone unavailable, copying regions\n");
+    }
+    int use_shm = shared_vfork ? 2 : snapshot_fd >= 0 ? 1 : 0;
 
     /* Header */
     ipc_header_t hdr = {
@@ -1741,6 +1760,7 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
         .ttbr0 = g->ttbr0,
         /* Rosetta state */
         .is_rosetta = (uint32_t)g->is_rosetta,
+        .vfork = (uint32_t)is_vfork,
         .ttbr1 = g->ttbr1,
         .kbuf_gpa = g->kbuf_gpa,
         .mmap_rx_next = g->mmap_rx_next,
@@ -1751,13 +1771,17 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
     };
     if (ipc_write_all(ipc_sock, &hdr, sizeof(hdr)) < 0) {
         fprintf(stderr, "hl: clone: failed to send header\n");
+        if (snapshot_fd >= 0) close(snapshot_fd);
         close(ipc_sock);
         return -LINUX_ENOMEM;
     }
 
-    /* COW path: send shm fd to child via SCM_RIGHTS */
+    /* Send the snapshot or shared backing via SCM_RIGHTS. */
     if (use_shm) {
-        if (send_fds(ipc_sock, &g->shm_fd, 1) < 0) {
+        int backing_fd = shared_vfork ? g->shm_fd : snapshot_fd;
+        int sent = send_fds(ipc_sock, &backing_fd, 1);
+        if (snapshot_fd >= 0) close(snapshot_fd);
+        if (sent < 0) {
             fprintf(stderr, "hl: clone: failed to send shm fd\n");
             close(ipc_sock);
             return -LINUX_ENOMEM;
@@ -1767,7 +1791,8 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
     /* Registers -- capture current vCPU state */
     ipc_registers_t regs = {0};
     regs.elr_el1   = vcpu_get_sysreg(vcpu, HV_SYS_REG_ELR_EL1);
-    regs.sp_el0    = vcpu_get_sysreg(vcpu, HV_SYS_REG_SP_EL0);
+    regs.sp_el0    = child_stack ? child_stack :
+                     vcpu_get_sysreg(vcpu, HV_SYS_REG_SP_EL0);
     regs.spsr_el1  = vcpu_get_sysreg(vcpu, HV_SYS_REG_SPSR_EL1);
     regs.vbar_el1  = vcpu_get_sysreg(vcpu, HV_SYS_REG_VBAR_EL1);
     regs.ttbr0_el1 = vcpu_get_sysreg(vcpu, HV_SYS_REG_TTBR0_EL1);
@@ -1776,7 +1801,8 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
     regs.mair_el1  = vcpu_get_sysreg(vcpu, HV_SYS_REG_MAIR_EL1);
     regs.cpacr_el1 = vcpu_get_sysreg(vcpu, HV_SYS_REG_CPACR_EL1);
     regs.tpidr_el0 = vcpu_get_sysreg(vcpu, HV_SYS_REG_TPIDR_EL0);
-    regs.sp_el1    = vcpu_get_sysreg(vcpu, HV_SYS_REG_SP_EL1);
+    regs.sp_el1    = child_sp_el1 ? child_sp_el1 :
+                     vcpu_get_sysreg(vcpu, HV_SYS_REG_SP_EL1);
     regs.ttbr1_el1 = vcpu_get_sysreg(vcpu, HV_SYS_REG_TTBR1_EL1);
     for (int i = 0; i < 31; i++)
         regs.x[i] = vcpu_get_gpr(vcpu, (unsigned)i);
@@ -2322,25 +2348,26 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
         return -LINUX_ENOMEM;
     }
 
-    close(ipc_sock);
-
-    /* After COW fork: parent stays on MAP_SHARED (no remap was done).
-     * The shm fd is kept open so subsequent forks can also use COW.
-     * The child has its own MAP_PRIVATE view of the same file. */
-
     /* Step 6: Record child in process table */
     proc_register_child(child_host_pid, child_guest_pid);
 
-    /* Step 7: For CLONE_VFORK, wait until child exits or execs.
-     * Since we can't detect exec, just wait for child to exit for now.
-     * This is correct for posix_spawn: child execs immediately. */
+    /* The child closes the socket on exit or after detaching for exec. */
     if (is_vfork) {
-        int status;
-        waitpid(child_host_pid, &status, 0);
-
-        /* Mark as exited in process table */
-        proc_mark_child_exited(child_host_pid, status);
+        char byte;
+        ssize_t n;
+        do {
+            n = read(ipc_sock, &byte, 1);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) {
+            fprintf(stderr, "hl: vfork synchronization failed: %s\n",
+                    strerror(errno));
+            kill(child_host_pid, SIGKILL);
+            int status;
+            if (waitpid(child_host_pid, &status, 0) >= 0)
+                proc_mark_child_exited(child_host_pid, status);
+        }
     }
+    close(ipc_sock);
 
     if (verbose)
         fprintf(stderr, "hl: clone: child pid=%lld (host=%d)\n",
@@ -2362,10 +2389,18 @@ int64_t sys_clone(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
     /* CLONE_VM without CLONE_THREAD: create an in-process VM-clone child.
      * Used by Rosetta's two-process JIT: the inferior shares guest memory
      * but has a separate TID and is waitable via wait4/ptrace. */
-    if ((flags & LINUX_CLONE_VM) && !(flags & LINUX_CLONE_THREAD)) {
+    if ((flags & LINUX_CLONE_VM) && !(flags & LINUX_CLONE_VFORK)) {
         return sys_clone_vm(vcpu, g, flags, child_stack,
                             ptid_gva, tls, ctid_gva, verbose);
     }
 
-    return sys_clone_fork(vcpu, g, flags, verbose);
+    uint64_t child_sp_el1 = 0;
+    if (flags & LINUX_CLONE_VFORK) {
+        child_sp_el1 = thread_alloc_sp_el1();
+        if (!child_sp_el1) return -LINUX_ENOMEM;
+    }
+    int64_t result = sys_clone_fork(vcpu, g, flags, child_stack,
+                                    child_sp_el1, verbose);
+    if (child_sp_el1) thread_free_sp_el1(child_sp_el1);
+    return result;
 }

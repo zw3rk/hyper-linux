@@ -62,8 +62,9 @@ void thread_register_main(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
     t->on_altstack     = 0;
     thread_ptrace_init(t);
 
-    /* Slot 0 is consumed by main thread */
-    sp_el1_allocated = 1ULL;
+    uint64_t top = GUEST_IPA_BASE + SHIM_DATA_BASE + BLOCK_2MB;
+    uint64_t slot = sp_el1 <= top ? (top - sp_el1) / 4096 : MAX_THREADS;
+    sp_el1_allocated = slot < MAX_THREADS ? (1ULL << slot) : 1ULL;
 
     pthread_mutex_unlock(&thread_lock);
 
@@ -279,6 +280,12 @@ uint64_t thread_alloc_sp_el1(void) {
     pthread_mutex_unlock(&thread_lock);
 
     return sp;
+}
+
+void thread_free_sp_el1(uint64_t sp) {
+    pthread_mutex_lock(&thread_lock);
+    thread_free_sp_el1_locked(sp);
+    pthread_mutex_unlock(&thread_lock);
 }
 
 void thread_for_each(void (*fn)(thread_entry_t *t, void *ctx), void *ctx) {

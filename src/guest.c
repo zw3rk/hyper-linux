@@ -343,9 +343,9 @@ int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits, int is_rosetta) {
 }
 
 int guest_init_from_shm(guest_t *g, int shm_fd, uint64_t size,
-                         uint32_t ipa_bits) {
+                         uint32_t ipa_bits, int shared) {
     memset(g, 0, sizeof(*g));
-    g->shm_fd = -1;  /* Child doesn't own the shm */
+    g->shm_fd = -1;
     g->ipa_base = GUEST_IPA_BASE;
     g->brk_base = BRK_BASE_DEFAULT;
     g->brk_current = BRK_BASE_DEFAULT;
@@ -359,11 +359,8 @@ int guest_init_from_shm(guest_t *g, int shm_fd, uint64_t size,
     g->interp_base = size - 0x100000000ULL;
     g->mmap_limit  = size - 0x200000000ULL;
 
-    /* Map the shm fd MAP_PRIVATE: copy-on-write semantics. Reads see
-     * the parent's frozen snapshot; writes are private to this process.
-     * macOS COW is page-granular — only modified pages are duplicated. */
     g->host_base = mmap(NULL, size, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE, shm_fd, 0);
+                        shared ? MAP_SHARED : MAP_PRIVATE, shm_fd, 0);
     if (g->host_base == MAP_FAILED) {
         perror("guest: mmap shm");
         g->host_base = NULL;
@@ -371,14 +368,15 @@ int guest_init_from_shm(guest_t *g, int shm_fd, uint64_t size,
         return -1;
     }
 
-    /* Close the shm fd — the mapping keeps the pages alive */
-    close(shm_fd);
+    if (shared) g->shm_fd = shm_fd;
+    else close(shm_fd);
 
     /* Create HVF VM with the same IPA width as the parent (checked). */
     hv_return_t ret = guest_create_vm_ipa(ipa_bits);
     if (ret != HV_SUCCESS) {
         munmap(g->host_base, size);
         g->host_base = NULL;
+        if (g->shm_fd >= 0) { close(g->shm_fd); g->shm_fd = -1; }
         return -1;
     }
 
@@ -389,11 +387,12 @@ int guest_init_from_shm(guest_t *g, int shm_fd, uint64_t size,
         hv_vm_destroy();
         munmap(g->host_base, size);
         g->host_base = NULL;
+        if (g->shm_fd >= 0) { close(g->shm_fd); g->shm_fd = -1; }
         return -1;
     }
 
     if (hl_verbose)
-        fprintf(stderr, "guest: COW fork: mapped %lluGB from shm "
+        fprintf(stderr, "guest: mapped %lluGB from fork backing "
                 "(ipa=%u bits)\n",
                 (unsigned long long)(size / (1024ULL * 1024 * 1024)),
                 ipa_bits);
@@ -401,6 +400,46 @@ int guest_init_from_shm(guest_t *g, int shm_fd, uint64_t size,
     /* Overflow segments start at the IPA just beyond the primary buffer */
     g->overflow_ipa_next = g->guest_size;
 
+    return 0;
+}
+
+int guest_detach_vfork(guest_t *g) {
+    char tmppath[] = "/tmp/hl-XXXXXX";
+    int fd = mkstemp(tmppath);
+    if (fd < 0) return -1;
+    unlink(tmppath);
+    if (ftruncate(fd, (off_t)g->guest_size) < 0) {
+        close(fd);
+        return -1;
+    }
+    void *base = mmap(NULL, g->guest_size, PROT_READ | PROT_WRITE,
+                      MAP_SHARED, fd, 0);
+    if (base == MAP_FAILED) {
+        close(fd);
+        return -1;
+    }
+    if (hv_vm_unmap(g->ipa_base, g->guest_size) != HV_SUCCESS) {
+        munmap(base, g->guest_size);
+        close(fd);
+        return -1;
+    }
+    hv_return_t r = hv_vm_map(base, g->ipa_base, g->guest_size,
+                              HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
+    if (r != HV_SUCCESS) {
+        if (hv_vm_map(g->host_base, g->ipa_base, g->guest_size,
+                      HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC) != HV_SUCCESS) {
+            fprintf(stderr, "hl: failed to restore vfork memory mapping\n");
+            abort();
+        }
+        munmap(base, g->guest_size);
+        close(fd);
+        return -1;
+    }
+    munmap(g->host_base, g->guest_size);
+    if (g->shm_fd >= 0) close(g->shm_fd);
+    g->host_base = base;
+    g->shm_fd = fd;
+    if (g->kbuf_gpa) g->kbuf_base = (uint8_t *)base + g->kbuf_gpa;
     return 0;
 }
 
