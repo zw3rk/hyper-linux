@@ -226,10 +226,9 @@ int main(void) {
         else FAIL("sigaction failed");
     }
 
-    /* Test setsid / setpgid stubs */
+    /* A non-session-leader can join or create its own process group. */
     TEST("setpgid");
     {
-        /* Should return 0 (stub) */
         if (setpgid(0, 0) == 0) PASS();
         else FAIL("setpgid failed");
     }

@@ -1399,6 +1399,8 @@ static int64_t sys_clone_vm(hv_vcpu_t parent_vcpu, guest_t *g,
     /* Allocate guest TID */
     int64_t child_tid = proc_alloc_pid();
     if (child_tid < 0) return -LINUX_EAGAIN;
+    int64_t pgid = proc_getpgid(0);
+    if (pgid < 0) return pgid;
 
     /* Allocate thread table slot */
     thread_entry_t *t = thread_alloc(child_tid);
@@ -1410,6 +1412,7 @@ static int64_t sys_clone_vm(hv_vcpu_t parent_vcpu, guest_t *g,
     /* Mark as VM-clone child (waitable via wait4, not CLONE_THREAD) */
     t->is_vm_clone = 1;
     t->parent_tid  = current_thread ? current_thread->guest_tid : 0;
+    t->wait_pgid   = pgid;
     t->exit_signal = (int)(flags & 0xFF);  /* Low byte = exit signal */
     if (t->exit_signal == 0)
         t->exit_signal = LINUX_SIGCHLD;

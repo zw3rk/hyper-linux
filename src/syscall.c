@@ -1718,7 +1718,7 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
         result = sys_sched_getaffinity(g, (int)x0, x1, x2);
         break;
     case SYS_getpgid:
-        result = proc_get_pid();
+        result = proc_getpgid((int)x0);
         break;
     case SYS_getgroups:
         result = sys_getgroups(g, (int)x0, x1);
@@ -2011,10 +2011,10 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
         break;
     }
     case SYS_setpgid:
-        result = 0;  /* Stub: process groups not meaningful */
+        result = proc_setpgid((int)x0, (int)x1);
         break;
     case SYS_setsid:
-        result = proc_get_pid();
+        result = proc_setsid();
         break;
 
     /* ---- Quick-win syscalls ---- */

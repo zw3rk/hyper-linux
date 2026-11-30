@@ -84,6 +84,7 @@ typedef struct {
      * Used by Rosetta's two-process JIT architecture. */
     int             is_vm_clone;      /* Waitable via wait4 */
     int64_t         parent_tid;       /* Parent TID for wait4 matching */
+    int64_t         wait_pgid;        /* Group inherited by VM-clone child */
     int             exit_signal;      /* Signal on exit (usually SIGCHLD) */
     int             vm_exited;        /* Child has exited */
     int             vm_exit_status;   /* Wait-format exit status */
@@ -183,7 +184,7 @@ void thread_ptrace_cont(thread_entry_t *t, int sig);
 /* Tracer: wait for a ptraced or vm-clone child to stop or exit.
  * Returns child TID on success, 0 on WNOHANG with none ready,
  * or negative Linux errno. Writes wait-format status to *out_status. */
-int64_t thread_ptrace_wait(int64_t tracer_tid, int pid, int *out_status,
+int64_t thread_ptrace_wait(int64_t tracer_tid, int pid, int64_t pgid, int *out_status,
                             int options);
 
 /* Get the thread table mutex (needed for ptrace wait blocking). */

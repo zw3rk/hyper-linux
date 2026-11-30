@@ -237,6 +237,12 @@ setuid, setgid, setreuid, setregid, setresuid, getresuid, setresgid,
 getresgid, setpriority, getpriority, setpgid, getpgid, setsid,
 getgroups, getrusage, getrlimit, setrlimit, sched_getaffinity,
 sched_setaffinity, prlimit64, sysinfo.
+.Pp
+Forked guest processes inherit their guest process group and session;
+group-based waits use guest identities rather than host process groups.
+The initial process starts in a synthetic session.
+In-process CLONE_VM children inherit their group for wait4 matching, but
+do not have independent process-group/session management or waitid support.
 .Ss I/O Optimization and Sync
 fallocate, sendfile, sync, fsync, fdatasync, msync, sched_yield,
 copy_file_range, splice, vmsplice, tee, fadvise64.

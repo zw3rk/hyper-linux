@@ -362,6 +362,7 @@ int64_t sys_execve(hv_vcpu_t vcpu, guest_t *g,
     guest_reset(g);
     mmap_reset_hints();
 
+    proc_mark_exec();
     /* Step 5a: Reset global process flags.  After exec, the new image
      * starts fresh — stale exit_group / futex_interrupt flags from a
      * previous multi-threaded state must not leak into the new program. */

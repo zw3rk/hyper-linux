@@ -15,6 +15,7 @@
  *   5. thread_lock  (thread.c)      — thread table
  *   5a. sfd_lock    (syscall_fd.c)  — special fd (never held with thread_lock)
  *   6. pid_lock     (syscall_proc.c) — process table / wait state
+ *   6a. registry_mutex (syscall_proc.c) — process registry; leaf
  *   7. futex bucket (futex.c)       — per-bucket, index-ordered if >1
  *   7. inotify_lock (syscall_inotify.c) — inotify watch table
  *

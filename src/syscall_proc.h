@@ -31,6 +31,10 @@ int proc_registry_exe(int64_t guest_pid, char *path, size_t size);
 /* Get/set current guest PID and PPID. */
 int64_t proc_get_pid(void);
 int64_t proc_get_ppid(void);
+int64_t proc_getpgid(int pid);
+int64_t proc_setpgid(int pid, int pgid);
+int64_t proc_setsid(void);
+void proc_mark_exec(void);
 
 /* Store shim blob pointer/size (called from hl.c at startup).
  * Avoids #including shim_blob.h in this module. */

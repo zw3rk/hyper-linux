@@ -75,6 +75,7 @@ static pthread_mutex_t pid_lock = PTHREAD_MUTEX_INITIALIZER; /* Lock order: 6 */
 static pthread_cond_t  pid_cond = PTHREAD_COND_INITIALIZER;  /* Signaled on child exit */
 static uint64_t pid_generation;
 static int child_notify_kq = -1;
+static void proc_registry_remove(int64_t pid);
 
 static void child_changed_locked(void) {
     pid_generation++;
@@ -82,6 +83,7 @@ static void child_changed_locked(void) {
 }
 
 static void child_retire_locked(proc_entry_t *entry) {
+    proc_registry_remove(entry->guest_pid);
     entry->active = 0;
     child_changed_locked();
 }
@@ -230,6 +232,8 @@ fail: {
 #define PROC_REGISTRY_SIZE 512
 typedef struct {
     int64_t guest_pid;
+    int64_t ppid, pgid, sid;
+    int did_exec;
     pid_t host_pid;
     uint64_t start_sec, start_usec;
     char exe[LINUX_PATH_MAX];
@@ -243,6 +247,13 @@ typedef struct {
 static proc_registry_t *registry;
 static int registry_fd = -1;
 static pthread_mutex_t registry_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static proc_registry_entry_t *registry_find(int64_t pid) {
+    for (int i = 0; i < PROC_REGISTRY_SIZE; i++)
+        if (registry->entries[i].guest_pid == pid)
+            return &registry->entries[i];
+    return NULL;
+}
 
 static int registry_lock(void) {
     pthread_mutex_lock(&registry_mutex);
@@ -306,24 +317,145 @@ int proc_registry_add(int64_t guest_pid_val, pid_t host_pid, const char *path) {
         int live = registry_live(&registry->entries[i]);
         if (live < 0) {
             int saved = errno;
-            registry_unlock();
+            if (registry_unlock() < 0) return -1;
             errno = saved;
             return -1;
         }
-        if (!live) { slot = i; break; }
+        if (!live) {
+            proc_registry_entry_t *parent =
+                registry_find(registry->entries[i].ppid);
+            int parent_live = parent ? registry_live(parent) : 0;
+            if (parent_live < 0) {
+                int saved = errno;
+                if (registry_unlock() < 0) return -1;
+                errno = saved;
+                return -1;
+            }
+            if (!parent_live) { slot = i; break; }
+        }
     }
     if (slot < 0) {
-        registry_unlock();
+        if (registry_unlock() < 0) return -1;
         errno = EAGAIN;
         return -1;
     }
     proc_registry_entry_t *entry = &registry->entries[slot];
+    proc_registry_entry_t *parent = registry_find(guest_pid);
+    int64_t pgid = parent ? parent->pgid : guest_pid_val;
+    int64_t sid = parent ? parent->sid : 0;
+    memset(entry, 0, sizeof(*entry));
     entry->guest_pid = guest_pid_val;
+    entry->ppid = parent ? guest_pid : 0;
+    entry->pgid = pgid;
+    entry->sid = sid;
     entry->host_pid = host_pid;
     entry->start_sec = info.pbi_start_tvsec;
     entry->start_usec = info.pbi_start_tvusec;
     snprintf(entry->exe, sizeof(entry->exe), "%s", path ? path : "");
     return registry_unlock();
+}
+
+static void proc_registry_remove(int64_t pid) {
+    if (registry_lock() < 0) {
+        perror("hl: process registry lock");
+        abort();
+    }
+    proc_registry_entry_t *entry = registry_find(pid);
+    if (!entry) {
+        fprintf(stderr, "hl: process registry missing child %lld\n",
+                (long long)pid);
+        abort();
+    }
+    memset(entry, 0, sizeof(*entry));
+    if (registry_unlock() < 0) {
+        perror("hl: process registry unlock");
+        abort();
+    }
+}
+
+int64_t proc_getpgid(int pid) {
+    if (pid < 0) return -LINUX_ESRCH;
+    if (registry_lock() < 0) return linux_errno();
+    proc_registry_entry_t *entry = registry_find(pid ? pid : guest_pid);
+    int64_t result = entry ? entry->pgid : -LINUX_ESRCH;
+    if (registry_unlock() < 0) return linux_errno();
+    return result;
+}
+
+int64_t proc_setpgid(int pid, int pgid) {
+    if (pid < 0 || pgid < 0) return -LINUX_EINVAL;
+    if (!pid) pid = (int)guest_pid;
+    if (!pgid) pgid = pid;
+    if (registry_lock() < 0) return linux_errno();
+    proc_registry_entry_t *self = registry_find(guest_pid);
+    proc_registry_entry_t *target = registry_find(pid);
+    int64_t result = 0;
+    if (!self || !target || (pid != guest_pid && target->ppid != guest_pid))
+        result = -LINUX_ESRCH;
+    else if (target->sid != self->sid || target->sid == target->guest_pid)
+        result = -LINUX_EPERM;
+    else if (pid != guest_pid && target->did_exec)
+        result = -LINUX_EACCES;
+    else if (pgid != pid) {
+        int found = 0;
+        for (int i = 0; i < PROC_REGISTRY_SIZE; i++)
+            if (registry->entries[i].guest_pid &&
+                registry->entries[i].pgid == pgid &&
+                registry->entries[i].sid == self->sid) {
+                found = 1;
+                break;
+            }
+        if (!found) result = -LINUX_EPERM;
+    }
+    if (!result) target->pgid = pgid;
+    if (registry_unlock() < 0) return linux_errno();
+    return result;
+}
+
+int64_t proc_setsid(void) {
+    if (registry_lock() < 0) return linux_errno();
+    proc_registry_entry_t *self = registry_find(guest_pid);
+    int64_t result = -LINUX_ESRCH;
+    if (self) {
+        result = guest_pid;
+        for (int i = 0; i < PROC_REGISTRY_SIZE; i++)
+            if (registry->entries[i].guest_pid &&
+                registry->entries[i].pgid == guest_pid) {
+                result = -LINUX_EPERM;
+                break;
+            }
+        if (result > 0) self->sid = self->pgid = guest_pid;
+    }
+    if (registry_unlock() < 0) return linux_errno();
+    return result;
+}
+
+void proc_mark_exec(void) {
+    if (registry_lock() < 0) {
+        perror("hl: process registry lock");
+        abort();
+    }
+    proc_registry_entry_t *entry = registry_find(guest_pid);
+    if (!entry) {
+        fprintf(stderr, "hl: process registry missing current process\n");
+        abort();
+    }
+    entry->did_exec = 1;
+    if (registry_unlock() < 0) {
+        perror("hl: process registry unlock");
+        abort();
+    }
+}
+
+/* The caller holds pid_lock. A matching group keeps the registry locked
+ * across the nonblocking host wait, serializing it with setpgid/setsid. */
+static int64_t group_wait_lock(int64_t pid, int64_t pgid) {
+    if (registry_lock() < 0) return linux_errno();
+    proc_registry_entry_t *entry = registry_find(pid);
+    int match = entry && entry->pgid == pgid;
+    if (!match && registry_unlock() < 0) return linux_errno();
+    if (!entry) return -LINUX_EIO;
+    return match;
 }
 
 int proc_registry_exe(int64_t guest_pid_val, char *path, size_t size) {
@@ -929,6 +1061,9 @@ static int write_rusage_to_guest(guest_t *g, uint64_t gva,
 
 int64_t sys_wait4(guest_t *g, int pid, uint64_t status_gva,
                   int options, uint64_t rusage_gva) {
+    int64_t wait_group = pid == 0 ? proc_getpgid(0) :
+                         pid < -1 ? -(int64_t)pid : 0;
+    if (wait_group < 0) return wait_group;
 
     /* First check for ptraced or vm-clone children in the thread table.
      * Rosetta's two-process JIT uses clone(CLONE_VM) + ptrace, and the
@@ -937,7 +1072,7 @@ int64_t sys_wait4(guest_t *g, int pid, uint64_t status_gva,
     if (current_thread) {
         int ptrace_status = 0;
         int64_t ptrace_tid = thread_ptrace_wait(
-            current_thread->guest_tid, pid, &ptrace_status, options);
+            current_thread->guest_tid, pid, wait_group, &ptrace_status, options);
         if (ptrace_tid > 0) {
             if (status_gva) {
                 int32_t ls = ptrace_status;
@@ -958,6 +1093,9 @@ int64_t sys_wait4(guest_t *g, int pid, uint64_t status_gva,
 
     pthread_mutex_lock(&pid_lock);
 
+    if (pid == 0 || pid < -1)
+        pid = -1;
+
     if (pid == -1) {
         /* Scan once, then wait for a child-state change. */
         for (;;) {
@@ -970,6 +1108,46 @@ int64_t sys_wait4(guest_t *g, int pid, uint64_t status_gva,
             for (int i = 0; i < PROC_TABLE_SIZE; i++) {
                 if (!proc_table[i].active)
                     continue;
+                if (wait_group) {
+                    proc_entry_t *entry = &proc_table[i];
+                    int64_t match = group_wait_lock(entry->guest_pid, wait_group);
+                    if (match < 0) {
+                        pthread_mutex_unlock(&pid_lock);
+                        return match;
+                    }
+                    if (!match) continue;
+                    found_any_child = 1;
+                    int status = entry->exit_status;
+                    struct rusage ru = {0};
+                    pid_t ret = entry->exited ? entry->host_pid :
+                        wait4(entry->host_pid, &status, mac_options | WNOHANG,
+                              rusage_gva ? &ru : NULL);
+                    if (registry_unlock() < 0) {
+                        int64_t error = linux_errno();
+                        if (ret > 0 && (WIFEXITED(status) || WIFSIGNALED(status))) {
+                            entry->exited = 1;
+                            entry->exit_status = status;
+                        }
+                        pthread_mutex_unlock(&pid_lock);
+                        return error;
+                    }
+                    if (ret <= 0) continue;
+                    int64_t gpid = entry->guest_pid;
+                    int notify = 0;
+                    if (WIFEXITED(status) || WIFSIGNALED(status)) {
+                        notify = !entry->exit_notified;
+                        child_retire_locked(entry);
+                    }
+                    pthread_mutex_unlock(&pid_lock);
+                    if (notify) child_signal_reaped(gpid, status);
+                    int32_t linux_status = status;
+                    if (status_gva &&
+                        guest_write(g, status_gva, &linux_status, 4) < 0)
+                        return -LINUX_EFAULT;
+                    if (rusage_gva && write_rusage_to_guest(g, rusage_gva, &ru) < 0)
+                        return -LINUX_EFAULT;
+                    return gpid;
+                }
                 found_any_child = 1;
                 if (proc_table[i].exited) {
                     /* Already reaped (from CLONE_VFORK wait) */
@@ -1003,7 +1181,8 @@ int64_t sys_wait4(guest_t *g, int pid, uint64_t status_gva,
                             /* Child already reaped — match Linux: return EFAULT */
                             pthread_mutex_lock(&pid_lock);
                             if (proc_table[slot].active &&
-                                proc_table[slot].host_pid == host_pid)
+                                proc_table[slot].host_pid == host_pid &&
+                                (WIFEXITED(status) || WIFSIGNALED(status)))
                                 child_retire_locked(&proc_table[slot]);
                             pthread_mutex_unlock(&pid_lock);
                             return -LINUX_EFAULT;
@@ -1013,7 +1192,8 @@ int64_t sys_wait4(guest_t *g, int pid, uint64_t status_gva,
                         write_rusage_to_guest(g, rusage_gva, &ru) < 0) {
                         pthread_mutex_lock(&pid_lock);
                         if (proc_table[slot].active &&
-                            proc_table[slot].host_pid == host_pid)
+                            proc_table[slot].host_pid == host_pid &&
+                            (WIFEXITED(status) || WIFSIGNALED(status)))
                             child_retire_locked(&proc_table[slot]);
                         pthread_mutex_unlock(&pid_lock);
                         return -LINUX_EFAULT;
@@ -1021,7 +1201,8 @@ int64_t sys_wait4(guest_t *g, int pid, uint64_t status_gva,
                     pthread_mutex_lock(&pid_lock);
                     int notify = 0;
                     if (proc_table[slot].active &&
-                        proc_table[slot].host_pid == host_pid) {
+                        proc_table[slot].host_pid == host_pid &&
+                        (WIFEXITED(status) || WIFSIGNALED(status))) {
                         notify = !proc_table[slot].exit_notified;
                         child_retire_locked(&proc_table[slot]);
                     }
@@ -1081,7 +1262,8 @@ int64_t sys_wait4(guest_t *g, int pid, uint64_t status_gva,
                     if (guest_write(g, status_gva, &linux_status, 4) < 0) {
                         pthread_mutex_lock(&pid_lock);
                         if (proc_table[slot].active &&
-                            proc_table[slot].host_pid == host_pid)
+                            proc_table[slot].host_pid == host_pid &&
+                            (WIFEXITED(status) || WIFSIGNALED(status)))
                             child_retire_locked(&proc_table[slot]);
                         pthread_mutex_unlock(&pid_lock);
                         return -LINUX_EFAULT;
@@ -1091,7 +1273,8 @@ int64_t sys_wait4(guest_t *g, int pid, uint64_t status_gva,
                     write_rusage_to_guest(g, rusage_gva, &ru) < 0) {
                     pthread_mutex_lock(&pid_lock);
                     if (proc_table[slot].active &&
-                        proc_table[slot].host_pid == host_pid)
+                        proc_table[slot].host_pid == host_pid &&
+                        (WIFEXITED(status) || WIFSIGNALED(status)))
                         child_retire_locked(&proc_table[slot]);
                     pthread_mutex_unlock(&pid_lock);
                     return -LINUX_EFAULT;
@@ -1100,7 +1283,8 @@ int64_t sys_wait4(guest_t *g, int pid, uint64_t status_gva,
                 /* Re-validate slot: another thread may have reaped it */
                 int notify = 0;
                 if (proc_table[slot].active &&
-                    proc_table[slot].host_pid == host_pid) {
+                    proc_table[slot].host_pid == host_pid &&
+                    (WIFEXITED(status) || WIFSIGNALED(status))) {
                     notify = !proc_table[slot].exit_notified;
                     child_retire_locked(&proc_table[slot]);
                 }
@@ -1142,6 +1326,12 @@ int64_t sys_wait4(guest_t *g, int pid, uint64_t status_gva,
 
 int64_t sys_waitid(guest_t *g, int idtype, int64_t id,
                    uint64_t infop_gva, int options) {
+    int64_t wait_group = 0;
+    if (idtype == P_PGID) {
+        if (id < 0 || id > INT_MAX) return -LINUX_EINVAL;
+        wait_group = id ? id : proc_getpgid(0);
+        if (wait_group < 0) return wait_group;
+    }
     /* Translate options: Linux WEXITED=4, WNOHANG=1, WSTOPPED=2,
      * WCONTINUED=8, WNOWAIT=0x01000000 */
 #define LINUX_WNOWAIT 0x01000000
@@ -1173,9 +1363,18 @@ int64_t sys_waitid(guest_t *g, int idtype, int64_t id,
         for (int i = 0; i < PROC_TABLE_SIZE; i++) {
             if (!proc_table[i].active) continue;
 
-            /* Match: P_ALL matches any, P_PID matches guest_pid */
             if (idtype == P_PID && proc_table[i].guest_pid != wait_pid)
                 continue;
+            int group_locked = 0;
+            if (idtype == P_PGID) {
+                int64_t match = group_wait_lock(proc_table[i].guest_pid, wait_group);
+                if (match < 0) {
+                    pthread_mutex_unlock(&pid_lock);
+                    return match;
+                }
+                if (!match) continue;
+                group_locked = 1;
+            }
 
             found_any = 1;
             int status;
@@ -1188,20 +1387,23 @@ int64_t sys_waitid(guest_t *g, int idtype, int64_t id,
                 ret = proc_table[i].host_pid;
             } else {
                 pid_t host_pid = proc_table[i].host_pid;
-                pthread_mutex_unlock(&pid_lock);
+                if (!group_locked) pthread_mutex_unlock(&pid_lock);
                 ret = waitpid(host_pid, &status, WNOHANG);
-                if (ret == 0) {
-                    /* This child hasn't exited yet — continue checking
-                     * others (P_ALL must scan all children). */
+                if (!group_locked)
                     pthread_mutex_lock(&pid_lock);
-                    continue;
-                }
-                if (ret < 0) {
-                    pthread_mutex_lock(&pid_lock);
-                    continue; /* Child may have been reaped concurrently */
-                }
-                pthread_mutex_lock(&pid_lock);
             }
+            if (group_locked) {
+                if (ret > 0) {
+                    proc_table[i].exited = 1;
+                    proc_table[i].exit_status = status;
+                }
+                if (registry_unlock() < 0) {
+                    int64_t error = linux_errno();
+                    pthread_mutex_unlock(&pid_lock);
+                    return error;
+                }
+            }
+            if (ret <= 0) continue;
 
             /* Fill siginfo_t in guest memory */
             if (infop_gva) {
