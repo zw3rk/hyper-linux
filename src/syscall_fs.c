@@ -62,8 +62,8 @@ static void translate_stat(const struct stat *mac, linux_stat_t *lin) {
     lin->st_ino     = mac->st_ino;
     lin->st_mode    = mac->st_mode;
     lin->st_nlink   = (uint32_t)mac->st_nlink;
-    lin->st_uid     = mac->st_uid;
-    lin->st_gid     = mac->st_gid;
+    lin->st_uid     = hl_id_host_to_guest_uid(mac->st_uid);
+    lin->st_gid     = hl_id_host_to_guest_gid(mac->st_gid);
     lin->st_rdev    = mac_to_linux_dev(mac->st_rdev);
     lin->st_size    = mac->st_size;
     lin->st_blksize = (int32_t)mac->st_blksize;
@@ -962,8 +962,8 @@ statx_have_stat:
     sx.stx_mask = STATX_BASIC_STATS;
     sx.stx_blksize = (uint32_t)mac_st.st_blksize;
     sx.stx_nlink = (uint32_t)mac_st.st_nlink;
-    sx.stx_uid = mac_st.st_uid;
-    sx.stx_gid = mac_st.st_gid;
+    sx.stx_uid = hl_id_host_to_guest_uid(mac_st.st_uid);
+    sx.stx_gid = hl_id_host_to_guest_gid(mac_st.st_gid);
     sx.stx_mode = (uint16_t)mac_st.st_mode;
     sx.stx_ino = mac_st.st_ino;
     sx.stx_size = mac_st.st_size;
@@ -2090,17 +2090,33 @@ int64_t sys_fchownat(guest_t *g, int dirfd, uint64_t path_gva,
         if (host_dirfd == -1) return -LINUX_EBADF;
     }
 
+    /* Map the requested ownership to the host side of the identity
+     * mapping (no-op unless hl --user was given).  (uid_t)-1
+     * ("keep owner") never equals the mapped guest uid, so it passes
+     * through and keeps its meaning. */
+    uint32_t host_owner = hl_id_guest_to_host_uid(owner);
+    uint32_t host_group = hl_id_guest_to_host_gid(group);
+
     int mac_flags = translate_at_flags(flags);
     {
         char rel[LINUX_PATH_MAX];
         int rootfd = beneath_dirfd(mnt, host_path, rel, sizeof(rel));
         int rc;
         if (rootfd >= 0) {
-            rc = fchownat(rootfd, rel, owner, group,
+            rc = fchownat(rootfd, rel, host_owner, host_group,
                           mac_flags | AT_RESOLVE_BENEATH);
             close(rootfd);
         } else {
-            rc = fchownat(host_dirfd, host_path, owner, group, mac_flags);
+            rc = fchownat(host_dirfd, host_path, host_owner, host_group, mac_flags);
+        }
+        if (rc < 0 && errno == EPERM && hl_id_mapped() &&
+            hl_id_guest_uid() == 0) {
+            /* Level-0 fake (cf. the mknod fake): guest root may chown
+             * to anything, but the non-root host user cannot change
+             * ownership to a group outside its own.  Report success;
+             * the host keeps the invoking user as owner, and stat()
+             * maps that back to the guest uid. */
+            rc = 0;
         }
         if (rc < 0) return linux_errno();
     }
@@ -2110,7 +2126,13 @@ int64_t sys_fchownat(guest_t *g, int dirfd, uint64_t path_gva,
 int64_t sys_fchown(int fd, uint32_t owner, uint32_t group) {
     int host_fd = fd_to_host(fd);
     if (host_fd < 0) return -LINUX_EBADF;
-    if (fchown(host_fd, owner, group) < 0)
+    uint32_t host_owner = hl_id_guest_to_host_uid(owner);
+    uint32_t host_group = hl_id_guest_to_host_gid(group);
+    int rc = fchown(host_fd, host_owner, host_group);
+    if (rc < 0 && errno == EPERM && hl_id_mapped() &&
+        hl_id_guest_uid() == 0)
+        rc = 0;  /* Level-0 fake, as in sys_fchownat(). */
+    if (rc < 0)
         return linux_errno();
     return 0;
 }

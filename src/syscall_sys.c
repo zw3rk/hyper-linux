@@ -116,6 +116,15 @@ int64_t sys_sched_getaffinity(guest_t *g, int pid, uint64_t size,
 }
 
 int64_t sys_getgroups(guest_t *g, int size, uint64_t list_gva) {
+    if (hl_id_mapped()) {
+        /* Mapped identity: the guest has exactly one (primary) group. */
+        uint32_t lg = hl_id_guest_gid();
+        if (size == 0) return 1;
+        if (size < 1) return -LINUX_EINVAL;
+        if (guest_write(g, list_gva, &lg, 4) < 0)
+            return -LINUX_EFAULT;
+        return 1;
+    }
     gid_t groups[64];
     int ngroups = getgroups(64, groups);
     if (ngroups < 0) return linux_errno();

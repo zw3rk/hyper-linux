@@ -1711,8 +1711,11 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
     char fd_str[32];
     snprintf(fd_str, sizeof(fd_str), "%d", sock_fds[1]);
 
-    /* Build child argv: [hl_path, [--verbose,] --fork-child, fd, NULL] */
-    char *child_argv[12];
+    /* Build child argv: [hl_path, [--verbose,] --audio-backend NAME,
+     * [--timeout N,] [--user UID:GID,] [--map-uid/--map-gid SPEC,]*
+     * --fork-child, fd, NULL].  Sized for the max map entries
+     * (HL_ID_MAP_MAX * 2 tokens) plus the fixed slots. */
+    char *child_argv[128];
     int ci = 0;
     child_argv[ci++] = self_path;
     if (verbose) child_argv[ci++] = "--verbose";
@@ -1728,6 +1731,37 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
         snprintf(timeout_str, sizeof(timeout_str), "%d", hl_watchdog_timeout_sec);
         child_argv[ci++] = "--timeout";
         child_argv[ci++] = timeout_str;
+    }
+    /* Inherit the identity mapping so guest fork children present the same
+     * uid/gid as their parent.  The self entry re-derives itself in the
+     * child (the invoking host user is the same), so only the --user flag
+     * and the explicit map entries are re-sent. */
+    if (hl_id_user_set()) {
+        char user_str[32];
+        snprintf(user_str, sizeof(user_str), "%u:%u",
+                 hl_id_guest_uid(), hl_id_guest_gid());
+        child_argv[ci++] = "--user";
+        child_argv[ci++] = user_str;
+    }
+    for (int i = 0; i < hl_id_uid_map_count() && ci < 124; i++) {
+        hl_id_map_t m;
+        char map_str[48];
+        if (hl_id_uid_map_get(i, &m) < 0)
+            continue;
+        snprintf(map_str, sizeof(map_str), "%u:%u:%u:%u",
+                 m.host_start, m.guest_start, m.host_count, m.guest_count);
+        child_argv[ci++] = "--map-uid";
+        child_argv[ci++] = map_str;
+    }
+    for (int i = 0; i < hl_id_gid_map_count() && ci < 124; i++) {
+        hl_id_map_t m;
+        char map_str[48];
+        if (hl_id_gid_map_get(i, &m) < 0)
+            continue;
+        snprintf(map_str, sizeof(map_str), "%u:%u:%u:%u",
+                 m.host_start, m.guest_start, m.host_count, m.guest_count);
+        child_argv[ci++] = "--map-gid";
+        child_argv[ci++] = map_str;
     }
     child_argv[ci++] = "--fork-child";
     child_argv[ci++] = fd_str;

@@ -175,6 +175,8 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
         }
 
         int threads = thread_active_count();
+        uint32_t uid = hl_id_guest_uid();
+        uint32_t gid = hl_id_guest_gid();
         char buf[2048];
         int len = snprintf(buf, sizeof(buf),
             "Name:\t%.15s\n"
@@ -182,8 +184,8 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
             "Tgid:\t%lld\n"
             "Pid:\t%lld\n"
             "PPid:\t%lld\n"
-            "Uid:\t1000\t1000\t1000\t1000\n"
-            "Gid:\t1000\t1000\t1000\t1000\n"
+            "Uid:\t%u\t%u\t%u\t%u\n"
+            "Gid:\t%u\t%u\t%u\t%u\n"
             "VmPeak:\t%llu kB\n"
             "VmSize:\t%llu kB\n"
             "VmRSS:\t%llu kB\n"
@@ -192,6 +194,8 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
             (long long)proc_get_pid(),
             (long long)proc_get_pid(),
             (long long)proc_get_ppid(),
+            uid, uid, uid, uid,
+            gid, gid, gid, gid,
             (unsigned long long)vm_size_kb,
             (unsigned long long)vm_size_kb,
             (unsigned long long)vm_rss_kb,

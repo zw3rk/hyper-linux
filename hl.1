@@ -17,6 +17,9 @@
 .Op Fl -guest-home Ar path
 .Op Fl -guest-cwd Ar path
 .Op Fl -isolated
+.Op Fl -user Ar uid\[:gid\]
+.Op Fl -map-uid Ar host:guest\[:count\[:guest_count\]\]
+.Op Fl -map-gid Ar host:guest\[:count\[:guest_count\]\]
 .Op Fl -app-profile
 .Op Fl -trace Ar categories
 .Op Fl -audio-backend Ar name
@@ -142,6 +145,53 @@ and do not set the default guest CWD.
 Useful for hermetic runs or explicit
 .Fl -bind
 profiles only.
+.It Fl -user Ar uid\[:gid\]
+Set the process's current guest identity: what
+.Xr getuid 2 ,
+.Xr geteuid 2 ,
+.Xr getresuid 2 ,
+.Xr getgroups 3
+and
+.Pa /proc/PID/status
+report.
+Default: uid 1000, gid 1000 (the identity upstream
+.Nm
+always presented).
+The flag also maps the invoking host user to that guest
+uid/gid, so files owned by the host user appear owned by the
+guest identity and
+.Xr chown 2
+requests map back.
+With a mapping active, stat(2)/statx(2) ownership is
+translated host to guest and
+.Xr chown 2
+guest to host; a guest-root chown the non-root host user cannot
+perform is reported as succeeding (a level-0 fake, cf.\ the
+mknod fake — the host keeps the invoking user as owner).
+.It Fl -map-uid Ar host:guest\[:count\[:guest_count\]\]
+Add a range entry in the style of the kernel's uid_map
+(host/outer first, repeatable): the
+.Ar count
+host uids from
+.Ar host
+map onto the guest uids from
+.Ar guest .
+One omitted
+.Ar count
+defaults to 1; when one
+.Ar count
+is given it widens both sides, and two give per-side widths, so a
+host range can map onto a single guest uid and back (the reverse
+direction collapses to the range start).
+.It Fl -map-gid Ar host:guest\[:count\[:guest_count\]\]
+As
+.Fl -map-uid ,
+but for gid.
+First matching explicit entry wins, then the
+.Fl -user
+self entry, then pass-through; (uid_t)-1 (the chown
+.quot "keep owner"
+sentinel) always passes through.
 .It Fl -app-profile
 Install the fuller rooted app profile (home, Music, Desktop,
 Documents, Downloads, /Volumes, virtual /dev and /proc).

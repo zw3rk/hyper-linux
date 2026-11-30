@@ -74,6 +74,143 @@ int hl_verbose = 0;
  * assembled in fork_ipc.c, not hl.c. */
 int hl_watchdog_timeout_sec = 0;
 
+/* ---------- Guest identity mapping (see syscall_internal.h) ---------- */
+/* Modeled on Linux user namespaces: a current guest uid/gid plus
+ * uid_map-style host<->guest range entries.  Defaults match the
+ * identity upstream hl always presented (1000/1000, no entries). */
+#define HL_ID_MAP_MAX 16
+
+static int      id_have_user = 0;
+static uint32_t id_guest_uid = 1000, id_guest_gid = 1000;
+static uid_t    id_host_uid;   /* invoking user, captured at first set() */
+static gid_t    id_host_gid;
+static hl_id_map_t id_uid_maps[HL_ID_MAP_MAX];
+static int     id_nuid_maps;
+static hl_id_map_t id_gid_maps[HL_ID_MAP_MAX];
+static int     id_ngid_maps;
+
+void hl_id_set(uint32_t uid, uint32_t gid) {
+    if (!id_have_user) {
+        id_host_uid = (uid_t)getuid();
+        id_host_gid = (gid_t)getgid();
+    }
+    id_guest_uid = uid;
+    id_guest_gid = gid;
+    id_have_user = 1;
+}
+int hl_id_user_set(void) { return id_have_user; }
+int hl_id_mapped(void) {
+    return id_have_user || id_nuid_maps > 0 || id_ngid_maps > 0;
+}
+uint32_t hl_id_guest_uid(void) { return id_guest_uid; }
+uint32_t hl_id_guest_gid(void) { return id_guest_gid; }
+
+int hl_id_map_uid_add(uint32_t host_start, uint32_t guest_start,
+                      uint32_t host_count, uint32_t guest_count) {
+    if (host_count == 0 || guest_count == 0 ||
+        id_nuid_maps >= HL_ID_MAP_MAX)
+        return -1;
+    if (host_start + host_count < host_start ||
+        guest_start + guest_count < guest_start)
+        return -1;   /* range overflow */
+    hl_id_map_t *m = &id_uid_maps[id_nuid_maps++];
+    m->host_start = host_start;
+    m->guest_start = guest_start;
+    m->host_count = host_count;
+    m->guest_count = guest_count;
+    return 0;
+}
+int hl_id_map_gid_add(uint32_t host_start, uint32_t guest_start,
+                      uint32_t host_count, uint32_t guest_count) {
+    if (host_count == 0 || guest_count == 0 ||
+        id_ngid_maps >= HL_ID_MAP_MAX)
+        return -1;
+    if (host_start + host_count < host_start ||
+        guest_start + guest_count < guest_start)
+        return -1;   /* range overflow */
+    hl_id_map_t *m = &id_gid_maps[id_ngid_maps++];
+    m->host_start = host_start;
+    m->guest_start = guest_start;
+    m->host_count = host_count;
+    m->guest_count = guest_count;
+    return 0;
+}
+
+/* Bidirectional range lookup: explicit entries first (first match
+ * wins, cf. the kernel's uid_map), then the implicit self entry the
+ * --user gives, then pass-through.  (uid_t)-1, the chown
+ * "keep owner" sentinel, always passes through.
+ *
+ * Entries are asymmetric: each side has its own width.  In the wider
+ * direction each value maps to its positional partner; in the reverse
+ * (narrower) direction everything collapses to the range start,
+ * exactly like a real uid_map where the mapped-in range has one entry. */
+static uint32_t id_translate(const hl_id_map_t *maps, int n, uint32_t v,
+                             int from_host, int is_gid) {
+    if (v == UINT32_MAX)
+        return v;
+    for (int i = 0; i < n; i++) {
+        uint32_t in_start = from_host ? maps[i].host_start
+                                      : maps[i].guest_start;
+        uint32_t out_start = from_host ? maps[i].guest_start
+                                       : maps[i].host_start;
+        uint32_t in_count = from_host ? maps[i].host_count
+                                      : maps[i].guest_count;
+        uint32_t out_count = from_host ? maps[i].guest_count
+                                       : maps[i].host_count;
+        if (v < in_start)
+            continue;
+        uint32_t off = v - in_start;
+        if (off >= in_count)
+            continue;
+        if (off >= out_count)
+            off = out_count - 1;   /* reverse: collapse to range start */
+        return out_start + off;
+    }
+    if (id_have_user) {
+        /* The --user self entry covers both axes: the invoking host
+         * uid<->guest uid and host gid<->guest gid. */
+        uint32_t host_v = is_gid ? (uint32_t)id_host_gid
+                                 : (uint32_t)id_host_uid;
+        uint32_t guest_v = is_gid ? id_guest_gid : id_guest_uid;
+        if (from_host) {
+            if (v == host_v)
+                return guest_v;
+        } else if (v == guest_v) {
+            return host_v;
+        }
+    }
+    return v;
+}
+
+uint32_t hl_id_host_to_guest_uid(uid_t host_uid) {
+    return id_translate(id_uid_maps, id_nuid_maps, (uint32_t)host_uid, 1, 0);
+}
+uint32_t hl_id_host_to_guest_gid(gid_t host_gid) {
+    return id_translate(id_gid_maps, id_ngid_maps, (uint32_t)host_gid, 1, 1);
+}
+uint32_t hl_id_guest_to_host_uid(uint32_t guest_uid) {
+    return id_translate(id_uid_maps, id_nuid_maps, guest_uid, 0, 0);
+}
+uint32_t hl_id_guest_to_host_gid(uint32_t guest_gid) {
+    return id_translate(id_gid_maps, id_ngid_maps, guest_gid, 0, 1);
+}
+
+int hl_id_uid_map_count(void) { return id_nuid_maps; }
+int hl_id_uid_map_get(int i, hl_id_map_t *out) {
+    if (i < 0 || i >= id_nuid_maps)
+        return -1;
+    *out = id_uid_maps[i];
+    return 0;
+}
+int hl_id_gid_map_count(void) { return id_ngid_maps; }
+int hl_id_gid_map_get(int i, hl_id_map_t *out) {
+    if (i < 0 || i >= id_ngid_maps)
+        return -1;
+    *out = id_gid_maps[i];
+    return 0;
+}
+
 /* ---------- FD table ---------- */
 fd_entry_t fd_table[FD_TABLE_SIZE];
 
@@ -1567,9 +1704,11 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
     /* ---- Identity and info syscalls ---- */
     case SYS_getuid:
     case SYS_geteuid:
+        result = (int64_t)hl_id_guest_uid();
+        break;
     case SYS_getgid:
     case SYS_getegid:
-        result = 1000;
+        result = (int64_t)hl_id_guest_gid();
         break;
     case SYS_gettimeofday:
         result = sys_gettimeofday(g, x0, x1);
@@ -2042,8 +2181,9 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
         result = 0;  /* Stub: pretend success */
         break;
     case SYS_getresuid: {
-        /* Write {ruid,euid,suid} = {1000,1000,1000} to guest pointers */
-        uint32_t uid = 1000;
+        /* Write {ruid,euid,suid} = the guest identity (all three the
+         * same; setuid/setresuid are no-op stubs above). */
+        uint32_t uid = hl_id_guest_uid();
         if ((x0 && guest_write(g, x0, &uid, 4) < 0) ||
             (x1 && guest_write(g, x1, &uid, 4) < 0) ||
             (x2 && guest_write(g, x2, &uid, 4) < 0)) {
@@ -2054,7 +2194,7 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
         break;
     }
     case SYS_getresgid: {
-        uint32_t gid = 1000;
+        uint32_t gid = hl_id_guest_gid();
         if ((x0 && guest_write(g, x0, &gid, 4) < 0) ||
             (x1 && guest_write(g, x1, &gid, 4) < 0) ||
             (x2 && guest_write(g, x2, &gid, 4) < 0)) {
