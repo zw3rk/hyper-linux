@@ -1715,7 +1715,7 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
      * [--timeout N,] [--user UID:GID,] [--map-uid/--map-gid SPEC,]*
      * --fork-child, fd, NULL].  Sized for the max map entries
      * (HL_ID_MAP_MAX * 2 tokens) plus the fixed slots. */
-    char *child_argv[128];
+    char *child_argv[132];
     int ci = 0;
     child_argv[ci++] = self_path;
     if (verbose) child_argv[ci++] = "--verbose";
@@ -1732,6 +1732,17 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
         child_argv[ci++] = "--timeout";
         child_argv[ci++] = timeout_str;
     }
+    char umask_dir_str[8], umask_file_str[8];
+    if (hl_umask_dir) {
+        snprintf(umask_dir_str, sizeof(umask_dir_str), "%03o", hl_umask_dir);
+        child_argv[ci++] = "--umask-dir";
+        child_argv[ci++] = umask_dir_str;
+    }
+    if (hl_umask_file) {
+        snprintf(umask_file_str, sizeof(umask_file_str), "%03o", hl_umask_file);
+        child_argv[ci++] = "--umask-file";
+        child_argv[ci++] = umask_file_str;
+    }
     /* Inherit the identity mapping so guest fork children present the same
      * uid/gid as their parent.  The self entry re-derives itself in the
      * child (the invoking host user is the same), so only the --user flag
@@ -1743,7 +1754,7 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
         child_argv[ci++] = "--user";
         child_argv[ci++] = user_str;
     }
-    for (int i = 0; i < hl_id_uid_map_count() && ci < 124; i++) {
+    for (int i = 0; i < hl_id_uid_map_count() && ci < 128; i++) {
         hl_id_map_t m;
         char map_str[48];
         if (hl_id_uid_map_get(i, &m) < 0)
@@ -1753,7 +1764,7 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
         child_argv[ci++] = "--map-uid";
         child_argv[ci++] = map_str;
     }
-    for (int i = 0; i < hl_id_gid_map_count() && ci < 124; i++) {
+    for (int i = 0; i < hl_id_gid_map_count() && ci < 128; i++) {
         hl_id_map_t m;
         char map_str[48];
         if (hl_id_gid_map_get(i, &m) < 0)

@@ -590,7 +590,8 @@ do_open:
     {
     int flags = translate_open_flags(linux_flags);
     if (beneath_rootfd >= 0) flags |= O_RESOLVE_BENEATH;
-    int host_fd = openat(host_dirfd, open_path, flags, mode);
+    int host_fd = openat(host_dirfd, open_path, flags,
+                         mode | (create_mode ? hl_umask_file : 0));
     int open_errno = errno;
     if (beneath_rootfd >= 0) { close(beneath_rootfd); beneath_rootfd = -1; }
     /* Rooted miss that looked like a host path: try sysroot basename. */
@@ -1744,11 +1745,11 @@ int64_t sys_mkdirat(guest_t *g, int dirfd, uint64_t path_gva, int mode) {
                              O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_RESOLVE_BENEATH);
                 opened_parent = 1;
             }
-            rc = (pfd >= 0) ? mkdirat(pfd, leaf, (mode_t)mode) : -1;
+            rc = (pfd >= 0) ? mkdirat(pfd, leaf, (mode_t)(mode | hl_umask_dir)) : -1;
             if (opened_parent && pfd >= 0) close(pfd);
             close(rootfd);
         } else {
-            rc = mkdirat(host_dirfd, host_path, (mode_t)mode);
+            rc = mkdirat(host_dirfd, host_path, (mode_t)(mode | hl_umask_dir));
         }
         if (rc < 0) return linux_errno();
         return 0;
@@ -1859,8 +1860,9 @@ int64_t sys_mknodat(guest_t *g, int dirfd, uint64_t path_gva,
      * fallback only fires for paths outside the virtual mounts.) */
     if (S_ISREG(mode) || S_ISSOCK(mode) || S_ISCHR(mode) ||
         S_ISBLK(mode) || (mode & S_IFMT) == 0) {
+        int extra = (S_ISREG(mode) || (mode & S_IFMT) == 0) ? hl_umask_file : 0;
         int fd = openat(host_dirfd, host_path, O_CREAT | O_WRONLY | O_EXCL,
-                        mode & 0777);
+                        (mode | extra) & 0777);
         if (fd < 0) return linux_errno();
         close(fd);
         return 0;
@@ -2018,9 +2020,21 @@ int64_t sys_truncate(guest_t *g, uint64_t path_gva, int64_t length) {
 
 /* ---------- permissions/ownership ---------- */
 
+static uint32_t chmod_extra_bits(mode_t type) {
+    if (S_ISDIR(type)) return (uint32_t)hl_umask_dir;
+    if (S_ISREG(type)) return (uint32_t)hl_umask_file;
+    return 0;
+}
+
 int64_t sys_fchmod(int fd, uint32_t mode) {
     int host_fd = fd_to_host(fd);
     if (host_fd < 0) return -LINUX_EBADF;
+    if (hl_umask_dir || hl_umask_file) {
+        struct stat st;
+        if (fstat(host_fd, &st) < 0)
+            return linux_errno();
+        mode |= chmod_extra_bits(st.st_mode);
+    }
     if (fchmod(host_fd, mode) < 0)
         return linux_errno();
     return 0;
@@ -2060,6 +2074,31 @@ int64_t sys_fchmodat(guest_t *g, int dirfd, uint64_t path_gva,
         char rel[LINUX_PATH_MAX];
         int rootfd = beneath_dirfd(mnt, host_path, rel, sizeof(rel));
         int rc;
+        if (hl_umask_dir || hl_umask_file) {
+            int basefd = rootfd >= 0 ? rootfd : host_dirfd;
+            const char *name = rootfd >= 0 ? rel : host_path;
+            int beneath = rootfd >= 0 ? AT_RESOLVE_BENEATH : 0;
+            int fd = openat(basefd, name, O_EVTONLY | O_CLOEXEC | O_NONBLOCK |
+                            (rootfd >= 0 ? O_RESOLVE_BENEATH : 0));
+            struct stat st;
+            if (fd >= 0) {
+                rc = fstat(fd, &st);
+                if (rc == 0)
+                    rc = fchmod(fd, mode | chmod_extra_bits(st.st_mode));
+                int saved_errno = errno;
+                close(fd);
+                if (rootfd >= 0) close(rootfd);
+                if (rc < 0) { errno = saved_errno; return linux_errno(); }
+                return 0;
+            }
+            if (fstatat(basefd, name, &st, beneath) < 0) {
+                int saved_errno = errno;
+                if (rootfd >= 0) close(rootfd);
+                errno = saved_errno;
+                return linux_errno();
+            }
+            mode |= chmod_extra_bits(st.st_mode);
+        }
         if (rootfd >= 0) {
             rc = fchmodat(rootfd, rel, mode, mac_flags | AT_RESOLVE_BENEATH);
             close(rootfd);

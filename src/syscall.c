@@ -73,6 +73,8 @@ int hl_verbose = 0;
  * --fork-child argv so posix_spawn children inherit it — the child argv is
  * assembled in fork_ipc.c, not hl.c. */
 int hl_watchdog_timeout_sec = 0;
+int hl_umask_dir = 0;
+int hl_umask_file = 0;
 
 /* ---------- Guest identity mapping (see syscall_internal.h) ---------- */
 /* Modeled on Linux user namespaces: a current guest uid/gid plus

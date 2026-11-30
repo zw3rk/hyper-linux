@@ -132,6 +132,8 @@ hl [options] <elf-binary> [args...]
 | `-V`, `--version` | Print version and exit |
 | `-v`, `--verbose` | Verbose output (ELF loading, syscalls) |
 | `-t`, `--timeout SECONDS` | Opt-in per-iteration vCPU watchdog (default: 0/off) |
+| `--umask-dir OCTAL` | Add bits to directory creation and chmod modes |
+| `--umask-file OCTAL` | Add bits to regular-file creation and chmod modes |
 | `--sysroot PATH` | Musl/glibc sysroot for dynamically-linked binaries |
 | `--fs-mode legacy\|rooted` | Filesystem namespace mode (default: rooted) |
 | `--bind HOST:GUEST` | Add a rooted-mode bind; accepts `:ro` and `GUEST=HOST` |

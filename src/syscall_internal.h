@@ -145,6 +145,8 @@ int mac_to_linux_flock_type(int mac_type);
  * running in syscall context, prefer g->verbose instead. */
 extern int hl_verbose;
 extern int hl_watchdog_timeout_sec;
+extern int hl_umask_dir;
+extern int hl_umask_file;
 
 /* ---------- Guest identity mapping ----------
  * Upstream hl presents a fixed guest identity (uid/gid 1000/1000) and

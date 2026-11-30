@@ -195,6 +195,24 @@ int main(int argc, char **argv) {
             verbose = 1;
             hl_verbose = 1;  /* Global flag for detached threads */
             arg_start++;
+        } else if ((strcmp(argv[arg_start], "--umask-dir") == 0 ||
+                    strcmp(argv[arg_start], "--umask-file") == 0) &&
+                   arg_start + 1 < argc) {
+            const char *value = argv[arg_start + 1];
+            char *end;
+            errno = 0;
+            unsigned long mask = strtoul(value, &end, 8);
+            if (value[0] < '0' || value[0] > '7' || *end != '\0' ||
+                errno != 0 || mask > 0777) {
+                fprintf(stderr, "hl: invalid %s value: %s\n",
+                        argv[arg_start], value);
+                return 1;
+            }
+            if (strcmp(argv[arg_start], "--umask-dir") == 0)
+                hl_umask_dir = (int)mask;
+            else
+                hl_umask_file = (int)mask;
+            arg_start += 2;
         } else if ((strcmp(argv[arg_start], "--timeout") == 0 ||
                     strcmp(argv[arg_start], "-t") == 0) &&
                    arg_start + 1 < argc) {

@@ -11,6 +11,8 @@
 .Op Fl hvV
 .Op Fl t Ar seconds
 .Op Fl -timeout Ar seconds
+.Op Fl -umask-dir Ar octal
+.Op Fl -umask-file Ar octal
 .Op Fl -sysroot Ar path
 .Op Fl -fs-mode Ar legacy|rooted
 .Op Fl -bind Ar host:guest
@@ -72,6 +74,14 @@ Print the version string and exit.
 Enable verbose output on stderr.
 Shows ELF loading details, page table layout, vCPU register
 configuration, and syscall-level diagnostics.
+.It Fl -umask-dir Ar octal
+Add bits to directory creation and chmod modes.
+The process umask still applies to creation.
+Default: 0.
+.It Fl -umask-file Ar octal
+Add bits to regular-file creation and chmod modes.
+The process umask still applies to creation.
+Default: 0.
 .It Fl t Ar seconds , Fl -timeout Ar seconds
 Opt-in hang watchdog for the main vCPU.
 Default: 0 (off).
