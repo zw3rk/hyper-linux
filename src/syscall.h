@@ -346,6 +346,17 @@ typedef struct {
 #define LINUX_FUTEX_WAIT  0
 #define LINUX_FUTEX_WAKE  1
 
+/* ---------- Linux fcntl lock constants ----------
+ * fcntl(2) F_SETLK/F_SETLKW/F_GETLK lock types (struct flock.l_type).
+ * The macOS values are different (<sys/fcntl.h>: F_RDLCK=1, F_UNLCK=2,
+ * F_WRLCK=3), so l_type is translated by name in syscall.c
+ * (linux_to_mac_flock_type / mac_to_linux_flock_type); passing the
+ * guest value through raw makes every read-lock request fail with
+ * EINVAL on macOS and silently downgrades write locks to shared. */
+#define LINUX_F_RDLCK    0
+#define LINUX_F_WRLCK    1
+#define LINUX_F_UNLCK    2
+
 /* ---------- Linux prctl operations ---------- */
 #define LINUX_PR_SET_PDEATHSIG  1
 #define LINUX_PR_GET_PDEATHSIG  2

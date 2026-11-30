@@ -1207,21 +1207,40 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
         memcpy(&l_start,  lflock + 8, 8);   /* offset 8 due to padding */
         memcpy(&l_len,    lflock + 16, 8);
 
+        /* Linux l_type values are NOT the macOS ones (F_RDLCK=0 vs 1,
+         * F_WRLCK=1 vs 3); translate, and reject anything else.  F_GETLK
+         * only takes F_RDLCK/F_WRLCK on Linux (F_UNLCK is EINVAL there). */
+        int mac_type = linux_to_mac_flock_type(l_type);
+        if (mac_type < 0 ||
+            (cmd == 5 && l_type == LINUX_F_UNLCK))
+            return -LINUX_EINVAL;
+
         struct flock mac_fl = {
             .l_start  = l_start,
             .l_len    = l_len,
             .l_pid    = 0,
-            .l_type   = l_type,   /* F_RDLCK=0, F_WRLCK=1, F_UNLCK=2 same on both */
+            .l_type   = mac_type,
             .l_whence = l_whence, /* SEEK_SET=0, SEEK_CUR=1, SEEK_END=2 same */
         };
 
         int mac_cmd = (cmd == 5) ? F_GETLK : (cmd == 6) ? F_SETLK : F_SETLKW;
-        if (fcntl(host_fd, mac_cmd, &mac_fl) < 0)
+        if (fcntl(host_fd, mac_cmd, &mac_fl) < 0) {
+            /* A conflicting lock: Linux returns EACCES for F_SETLK
+             * but EAGAIN for F_SETLKW; macOS uses EAGAIN for both. */
+            if (errno == EAGAIN && mac_cmd == F_SETLK)
+                return -LINUX_EACCES;
             return linux_errno();
+        }
 
-        /* For F_GETLK, write back the result */
+        /* For F_GETLK, write back the result.  The kernel returns one
+         * of the three macOS lock types, so the name-based translation
+         * back to Linux values always succeeds.  The holder's l_pid is
+         * passed through unchanged: on Linux fl_owner is an opaque
+         * cookie the kernel never dereferences, so the reported pid
+         * stays as the kernel fills it (nfsd relies on this). */
         if (cmd == 5) {
-            int16_t rt = mac_fl.l_type, rw = mac_fl.l_whence;
+            int16_t rt = (int16_t)mac_to_linux_flock_type(mac_fl.l_type);
+            int16_t rw = mac_fl.l_whence;
             int64_t rs = mac_fl.l_start, rl = mac_fl.l_len;
             int32_t rp = mac_fl.l_pid;
             memset(lflock, 0, sizeof(lflock));

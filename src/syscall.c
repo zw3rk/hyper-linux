@@ -486,6 +486,33 @@ int linux_to_mac_status_flags(int linux_flags) {
     return mac_flags;
 }
 
+/* Translate Linux fcntl lock types (struct flock.l_type) to macOS.
+ * The constants diverge: Linux (asm-generic/fcntl.h) has F_RDLCK=0,
+ * F_WRLCK=1, F_UNLCK=2, while macOS (<sys/fcntl.h>) has F_RDLCK=1,
+ * F_UNLCK=2, F_WRLCK=3.  A raw pass-through makes every F_RDLCK
+ * request EINVAL on macOS (1 means F_RDLCK there) and silently
+ * downgrades F_WRLCK to a shared lock (1 means shared there).
+ * Translate by name instead.  Return -1 for an unknown value. */
+int linux_to_mac_flock_type(int linux_type) {
+    switch (linux_type) {
+    case LINUX_F_RDLCK: return F_RDLCK;
+    case LINUX_F_WRLCK: return F_WRLCK;
+    case LINUX_F_UNLCK: return F_UNLCK;
+    default:            return -1;
+    }
+}
+
+/* Reverse of linux_to_mac_flock_type.  Used for F_GETLK write-back.
+ * Return -1 for an unknown value. */
+int mac_to_linux_flock_type(int mac_type) {
+    switch (mac_type) {
+    case F_RDLCK: return LINUX_F_RDLCK;
+    case F_WRLCK: return LINUX_F_WRLCK;
+    case F_UNLCK: return LINUX_F_UNLCK;
+    default:      return -1;
+    }
+}
+
 /* ---------- Gap-finding allocator for mmap ---------- */
 
 /* Find the first free gap of at least `length` bytes in the guest address

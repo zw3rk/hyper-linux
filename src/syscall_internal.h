@@ -115,6 +115,16 @@ int mac_to_linux_status_flags(int mac_flags);
 /* Translate Linux status flags (F_SETFL arg) to macOS equivalents. */
 int linux_to_mac_status_flags(int linux_flags);
 
+/* Translate a Linux fcntl(2) F_*LK lock type (struct flock.l_type:
+ * F_RDLCK=0, F_WRLCK=1, F_UNLCK=2) to the macOS equivalent
+ * (F_RDLCK=1, F_WRLCK=3, F_UNLCK=2); -1 if unknown.  Used by
+ * sys_fcntl F_SETLK/F_SETLKW. */
+int linux_to_mac_flock_type(int linux_type);
+
+/* Translate a macOS fcntl(2) lock type back to the Linux equivalent;
+ * -1 if unknown.  Used by sys_fcntl F_GETLK write-back. */
+int mac_to_linux_flock_type(int mac_type);
+
 /* ---------- Global verbose flag ---------- */
 /* Set once by hl.c main() from --verbose. Used by detached threads
  * (rosettad handler) that don't have access to a guest_t. For code
