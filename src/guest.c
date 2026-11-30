@@ -950,6 +950,24 @@ int guest_get_used_regions(const guest_t *g, unsigned int shim_size,
         n++;
     }
 
+    /* The fallback snapshot must include the dynamic linker as well as
+     * the low mmap arenas. Nested forks can use this path after a COW
+     * child has dirtied the linker's data. */
+    for (int i = 0; i < g->nregions; i++) {
+        const guest_region_t *r = &g->regions[i];
+        if (r->prot == 0 || r->start < g->interp_base ||
+            r->end <= r->start || r->end > g->guest_size)
+            continue;
+        if (n >= max)
+            return -1;
+        uint64_t start = r->start & ~4095ULL;
+        uint64_t tail = (4096 - (r->end & 4095)) & 4095;
+        if (tail > g->guest_size - r->end) tail = g->guest_size - r->end;
+        out[n].offset = start;
+        out[n].size = r->end + tail - start;
+        n++;
+    }
+
     /* Rosetta segments in primary buffer (loaded near interp_base) */
     if (n < max && g->rosetta_guest_base != 0 && g->rosetta_size != 0) {
         out[n].offset = g->rosetta_guest_base;
