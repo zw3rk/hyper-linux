@@ -792,7 +792,8 @@ int64_t sys_newfstatat(guest_t *g, int dirfd, uint64_t path_gva,
             mac_st.st_nlink = 1;
         } else {
             /* Try /proc interception first (macOS has no /proc filesystem) */
-            int intercepted = proc_intercept_stat(path, &mac_st);
+            int intercepted = proc_intercept_stat(path, &mac_st,
+                                                  flags & LINUX_AT_SYMLINK_NOFOLLOW);
             if (intercepted == -1) return linux_errno();
             if (intercepted == -2) {
                 char hostbuf[LINUX_PATH_MAX];
@@ -927,7 +928,8 @@ int64_t sys_statx(guest_t *g, int dirfd, uint64_t path_gva,
             goto statx_have_stat;
         }
         {
-            int pi = proc_intercept_stat(path, &mac_st);
+            int pi = proc_intercept_stat(path, &mac_st,
+                                         flags & LINUX_AT_SYMLINK_NOFOLLOW);
             if (pi == -1) return linux_errno();
             if (pi == 0) goto statx_have_stat;
         }
@@ -1911,7 +1913,7 @@ int64_t sys_faccessat(guest_t *g, int dirfd, uint64_t path_gva,
         return 0;
 
     struct stat dummy_st;
-    if (proc_intercept_stat(path, &dummy_st) == 0)
+    if (proc_intercept_stat(path, &dummy_st, flags & LINUX_AT_SYMLINK_NOFOLLOW) == 0)
         return 0;
 
     char hostbuf[LINUX_PATH_MAX];

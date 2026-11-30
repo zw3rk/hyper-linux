@@ -34,6 +34,10 @@
 #include <sys/wait.h>
 #include <sys/resource.h>       /* struct rusage, for wait4 rusage population */
 #include <sys/sysctl.h>
+#include <sys/mman.h>
+#include <sys/proc.h>
+#include <libproc.h>
+#include <limits.h>
 
 /* ---------- Process state ---------- */
 
@@ -66,9 +70,128 @@ static _Atomic uint64_t sysreg_write_count = 0;  /* EC=0x18 Dir=0 (DC CVAU, IC I
 
 /* Process table for tracking fork children */
 static proc_entry_t proc_table[PROC_TABLE_SIZE];
-static int64_t next_guest_pid = 2;
 static pthread_mutex_t pid_lock = PTHREAD_MUTEX_INITIALIZER; /* Lock order: 6 */
 static pthread_cond_t  pid_cond = PTHREAD_COND_INITIALIZER;  /* Signaled on child exit */
+
+#define PROC_REGISTRY_SIZE 512
+typedef struct {
+    int64_t guest_pid;
+    pid_t host_pid;
+    uint64_t start_sec, start_usec;
+    char exe[LINUX_PATH_MAX];
+} proc_registry_entry_t;
+
+typedef struct {
+    _Atomic uint32_t next_pid;
+    proc_registry_entry_t entries[PROC_REGISTRY_SIZE];
+} proc_registry_t;
+
+static proc_registry_t *registry;
+static int registry_fd = -1;
+static pthread_mutex_t registry_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static int registry_lock(void) {
+    pthread_mutex_lock(&registry_mutex);
+    struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET,
+                          .l_start = 0, .l_len = 1 };
+    while (fcntl(registry_fd, F_SETLKW, &lock) < 0) {
+        if (errno == EINTR) continue;
+        pthread_mutex_unlock(&registry_mutex);
+        return -1;
+    }
+    return 0;
+}
+
+static int registry_unlock(void) {
+    struct flock lock = { .l_type = F_UNLCK, .l_whence = SEEK_SET,
+                          .l_start = 0, .l_len = 1 };
+    int rc = fcntl(registry_fd, F_SETLK, &lock);
+    pthread_mutex_unlock(&registry_mutex);
+    return rc;
+}
+
+int proc_registry_fd(void) {
+    return registry_fd;
+}
+
+int proc_registry_attach(int fd) {
+    void *p = mmap(NULL, sizeof(*registry), PROT_READ | PROT_WRITE,
+                   MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) return -1;
+    registry = p;
+    registry_fd = fd;
+    return 0;
+}
+
+static int registry_process_info(pid_t pid, struct proc_bsdinfo *info) {
+    errno = 0;
+    int n = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, info, sizeof(*info));
+    if (n == sizeof(*info)) return 0;
+    if (n == 0 && errno == 0) errno = ESRCH;
+    return -1;
+}
+
+static int registry_live(const proc_registry_entry_t *entry) {
+    struct proc_bsdinfo info;
+    if (registry_process_info(entry->host_pid, &info) < 0) {
+        if (errno == ESRCH) return 0;
+        return -1;
+    }
+    return info.pbi_status != SZOMB &&
+           info.pbi_start_tvsec == entry->start_sec &&
+           info.pbi_start_tvusec == entry->start_usec;
+}
+
+int proc_registry_add(int64_t guest_pid_val, pid_t host_pid, const char *path) {
+    struct proc_bsdinfo info;
+    if (registry_process_info(host_pid, &info) < 0) return -1;
+    if (registry_lock() < 0) return -1;
+    int slot = -1;
+    for (int i = 0; i < PROC_REGISTRY_SIZE; i++) {
+        if (!registry->entries[i].guest_pid) { slot = i; break; }
+        int live = registry_live(&registry->entries[i]);
+        if (live < 0) {
+            int saved = errno;
+            registry_unlock();
+            errno = saved;
+            return -1;
+        }
+        if (!live) { slot = i; break; }
+    }
+    if (slot < 0) {
+        registry_unlock();
+        errno = EAGAIN;
+        return -1;
+    }
+    proc_registry_entry_t *entry = &registry->entries[slot];
+    entry->guest_pid = guest_pid_val;
+    entry->host_pid = host_pid;
+    entry->start_sec = info.pbi_start_tvsec;
+    entry->start_usec = info.pbi_start_tvusec;
+    snprintf(entry->exe, sizeof(entry->exe), "%s", path ? path : "");
+    return registry_unlock();
+}
+
+int proc_registry_exe(int64_t guest_pid_val, char *path, size_t size) {
+    if (registry_lock() < 0) return -1;
+    int rc = -1, saved = ENOENT;
+    for (int i = 0; i < PROC_REGISTRY_SIZE; i++) {
+        proc_registry_entry_t *entry = &registry->entries[i];
+        if (entry->guest_pid != guest_pid_val) continue;
+        int live = registry_live(entry);
+        if (live < 0) { saved = errno; break; }
+        if (!live || !entry->exe[0]) break;
+        if (snprintf(path, size, "%s", entry->exe) >= (int)size) {
+            saved = ENAMETOOLONG;
+            break;
+        }
+        rc = 0;
+        break;
+    }
+    if (registry_unlock() < 0) return -1;
+    if (rc < 0) errno = saved;
+    return rc;
+}
 
 /* Global flag for exit_group: signals all threads to terminate.
  * Atomic to avoid undefined behavior under C11 memory model when
@@ -264,13 +387,28 @@ static void dump_rosetta_state(hv_vcpu_t vcpu, guest_t *g) {
 
 /* ---------- Public API ---------- */
 
-void proc_init(void) {
+int proc_init(void) {
     guest_pid = 1;
     parent_pid = 0;
-    next_guest_pid = 2;
+    if (!registry) {
+        char name[] = "/tmp/hl-proc-XXXXXX";
+        int fd = mkstemp(name);
+        if (fd < 0) return -1;
+        if (unlink(name) < 0 || ftruncate(fd, sizeof(*registry)) < 0 ||
+            proc_registry_attach(fd) < 0) {
+            int saved = errno;
+            close(fd);
+            errno = saved;
+            return -1;
+        }
+        memset(registry, 0, sizeof(*registry));
+        atomic_init(&registry->next_pid, 2);
+        if (proc_registry_add(guest_pid, getpid(), NULL) < 0) return -1;
+    }
     memset(proc_table, 0, sizeof(proc_table));
     thread_init();
     futex_init();
+    return 0;
 }
 
 int64_t proc_get_pid(void) {
@@ -310,6 +448,25 @@ void proc_set_elf_path(const char *path) {
         elf_path[sizeof(elf_path) - 1] = '\0';
     } else {
         elf_path[0] = '\0';
+    }
+    if (registry) {
+        if (registry_lock() < 0) {
+            perror("hl: process registry lock");
+            exit(1);
+        }
+        int found = 0;
+        for (int i = 0; i < PROC_REGISTRY_SIZE; i++) {
+            proc_registry_entry_t *entry = &registry->entries[i];
+            if (entry->guest_pid == guest_pid && entry->host_pid == getpid()) {
+                snprintf(entry->exe, sizeof(entry->exe), "%s", elf_path);
+                found = 1;
+                break;
+            }
+        }
+        if (registry_unlock() < 0 || !found) {
+            fprintf(stderr, "hl: failed to update process executable registry\n");
+            exit(1);
+        }
     }
 }
 
@@ -375,10 +532,11 @@ void proc_set_identity(int64_t pid, int64_t ppid) {
 }
 
 int64_t proc_alloc_pid(void) {
-    pthread_mutex_lock(&pid_lock);
-    int64_t pid = next_guest_pid++;
-    pthread_mutex_unlock(&pid_lock);
-    return pid;
+    uint32_t pid = atomic_load(&registry->next_pid);
+    do {
+        if (pid > INT_MAX) return -1;
+    } while (!atomic_compare_exchange_weak(&registry->next_pid, &pid, pid + 1));
+    return (int64_t)pid;
 }
 
 /* Try to reap exited children from the process table. Calls waitpid

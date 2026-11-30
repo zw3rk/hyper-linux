@@ -22,7 +22,11 @@
 /* ---------- Process state ---------- */
 
 /* Initialize the process subsystem. */
-void proc_init(void);
+int proc_init(void);
+int proc_registry_fd(void);
+int proc_registry_attach(int fd);
+int proc_registry_add(int64_t guest_pid, pid_t host_pid, const char *path);
+int proc_registry_exe(int64_t guest_pid, char *path, size_t size);
 
 /* Get/set current guest PID and PPID. */
 int64_t proc_get_pid(void);

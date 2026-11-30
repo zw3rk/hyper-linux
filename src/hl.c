@@ -1044,7 +1044,10 @@ too_many_regions:
 
     /* ---- Step 6: Build Linux initial stack ---- */
     syscall_init();
-    proc_init();
+    if (proc_init() < 0) {
+        perror("hl: process registry");
+        return 1;
+    }
 
     /* Record the absolute path of the hl binary itself so that
      * sub-processes (rosettad AOT translation) can invoke it. */

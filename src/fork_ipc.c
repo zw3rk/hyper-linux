@@ -79,7 +79,7 @@ int fork_vfork_detach(guest_t *g) {
 /* Magic values for IPC frame delimiters */
 #define IPC_MAGIC_HEADER  0x484C464BU  /* "HLFK" */
 #define IPC_MAGIC_SENTINEL 0x484C4F4BU /* "HLOK" */
-#define IPC_VERSION       9  /* v9: shared vfork and cloned fork backing */
+#define IPC_VERSION       10 /* v10: shared process registry */
 #define IPC_FD_HAS_OBJECT 1            /* ipc_fd_entry_t.pad: synthetic open-file follows */
 #define IPC_FD_RECREATE_EPOLL 2        /* ipc_fd_entry_t.pad: epoll state follows */
 
@@ -356,6 +356,14 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
     if (verbose)
         fprintf(stderr, "hl: fork-child: pid=%lld ppid=%lld\n",
                 (long long)hdr.child_pid, (long long)hdr.parent_pid);
+
+    int registry_fd = -1, registry_count = 0;
+    if (recv_fds(ipc_fd, &registry_fd, 1, &registry_count) < 0 ||
+        registry_count != 1 || proc_registry_attach(registry_fd) < 0) {
+        fprintf(stderr, "hl: fork-child: failed to attach process registry\n");
+        if (registry_fd >= 0) close(registry_fd);
+        return 1;
+    }
 
     /* Set process identity via accessor (static state lives in syscall_proc.c) */
     proc_set_identity(hdr.child_pid, hdr.parent_pid);
@@ -1043,7 +1051,10 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
     HV_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_PC, regs.elr_el1));
     HV_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_CPSR, 0)); /* EL0t */
 
-    proc_init();
+    if (proc_init() < 0) {
+        perror("hl: fork-child: process registry");
+        return 1;
+    }
     /* Restore identity after proc_init (which resets pid/ppid to 1/0) */
     proc_set_identity(hdr.child_pid, hdr.parent_pid);
     /* proc_set_shim was called above from IPC data (step 6d) */
@@ -1115,6 +1126,7 @@ static int64_t sys_clone_thread(hv_vcpu_t parent_vcpu, guest_t *g,
                                 uint64_t ctid_gva, int verbose) {
     /* Allocate guest TID */
     int64_t child_tid = proc_alloc_pid();
+    if (child_tid < 0) return -LINUX_EAGAIN;
 
     /* Allocate thread table slot */
     thread_entry_t *t = thread_alloc(child_tid);
@@ -1386,6 +1398,7 @@ static int64_t sys_clone_vm(hv_vcpu_t parent_vcpu, guest_t *g,
                              uint64_t ctid_gva, int verbose) {
     /* Allocate guest TID */
     int64_t child_tid = proc_alloc_pid();
+    if (child_tid < 0) return -LINUX_EAGAIN;
 
     /* Allocate thread table slot */
     thread_entry_t *t = thread_alloc(child_tid);
@@ -1729,6 +1742,14 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
 
     /* Step 4: Assign guest PID to child */
     int64_t child_guest_pid = proc_alloc_pid();
+    if (child_guest_pid < 0 ||
+        proc_registry_add(child_guest_pid, child_host_pid, proc_get_elf_path()) < 0) {
+        fprintf(stderr, "hl: clone: process registry allocation failed\n");
+        close(ipc_sock);
+        kill(child_host_pid, SIGKILL);
+        waitpid(child_host_pid, NULL, 0);
+        return -LINUX_EAGAIN;
+    }
 
     /* Step 5: Serialize state to child */
 
@@ -1771,6 +1792,13 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
     };
     if (ipc_write_all(ipc_sock, &hdr, sizeof(hdr)) < 0) {
         fprintf(stderr, "hl: clone: failed to send header\n");
+        if (snapshot_fd >= 0) close(snapshot_fd);
+        close(ipc_sock);
+        return -LINUX_ENOMEM;
+    }
+    int registry_fd = proc_registry_fd();
+    if (send_fds(ipc_sock, &registry_fd, 1) < 0) {
+        fprintf(stderr, "hl: clone: failed to send process registry\n");
         if (snapshot_fd >= 0) close(snapshot_fd);
         close(ipc_sock);
         return -LINUX_ENOMEM;
