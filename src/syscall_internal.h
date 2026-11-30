@@ -40,8 +40,20 @@
 #ifndef SYSCALL_INTERNAL_H
 #define SYSCALL_INTERNAL_H
 
-#include "syscall.h"
+#include <stdatomic.h>
 #include <pthread.h>
+
+typedef struct {
+    atomic_uint refs;
+    pthread_mutex_t lock;
+    void *stream;
+} hl_dir_stream_t;
+
+hl_dir_stream_t *hl_dir_stream_new(void *stream);
+void hl_dir_stream_retain(hl_dir_stream_t *state);
+void hl_dir_stream_release(hl_dir_stream_t *state);
+
+#include "syscall.h"
 
 /* ---------- Named constants ---------- */
 

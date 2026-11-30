@@ -108,7 +108,7 @@ void hl_descriptor_release(hl_descriptor_t *d) {
         }
         if (d->dir) {
             if (d->type == FD_DIR)
-                closedir((DIR *)d->dir);
+                hl_dir_stream_release(d->dir);
             else if (d->type == FD_EPOLL)
                 free(d->dir);
             d->dir = NULL;
@@ -305,7 +305,7 @@ int hl_fd_remove(int guest_fd, hl_fd_detached_t *out) {
  * detached_finish) must route through this so the whitelist cannot drift. */
 void hl_fd_free_dir(int type, void *dir) {
     if (!dir) return;
-    if (type == FD_DIR) closedir((DIR *)dir);
+    if (type == FD_DIR) hl_dir_stream_release(dir);
     else if (type == FD_EPOLL) free(dir);
     else if (type == FD_VIRTUAL_DIR) hl_vdir_release(dir);  /* refcounted */
     /* FD_DEVICE and everything else: not owned here. */

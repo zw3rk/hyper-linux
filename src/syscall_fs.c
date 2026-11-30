@@ -628,14 +628,23 @@ do_open:
     /* For directories, create a DIR* for subsequent getdents64 calls */
     if (is_dir) {
         int dup_fd = dup(host_fd);
-        if (dup_fd >= 0) {
-            DIR *dir = fdopendir(dup_fd);
-            if (dir) {
-                fd_table[guest_fd].dir = dir;
-            } else {
-                close(dup_fd);
-            }
+        DIR *dir = dup_fd >= 0 ? fdopendir(dup_fd) : NULL;
+        if (!dir) {
+            int saved = errno;
+            if (dup_fd >= 0) close(dup_fd);
+            fd_snapshot_and_close(guest_fd, &(fd_entry_t){0});
+            close(host_fd);
+            errno = saved;
+            return linux_errno();
         }
+        hl_dir_stream_t *state = hl_dir_stream_new(dir);
+        if (!state) {
+            closedir(dir);
+            fd_snapshot_and_close(guest_fd, &(fd_entry_t){0});
+            close(host_fd);
+            return -LINUX_ENOMEM;
+        }
+        fd_table[guest_fd].dir = state;
     }
 
     return guest_fd;
@@ -1014,16 +1023,9 @@ int64_t sys_dup(int oldfd) {
         return -LINUX_ENOMEM;
     }
 
-    /* Create a fresh DIR* for directory FDs (see sys_dup3 comment) */
     if (fd_table[oldfd].type == FD_DIR) {
-        int dir_fd = dup(new_host_fd);
-        if (dir_fd >= 0) {
-            DIR *dir = fdopendir(dir_fd);
-            if (dir)
-                fd_table[guest_fd].dir = dir;
-            else
-                close(dir_fd);
-        }
+        fd_table[guest_fd].dir = fd_table[oldfd].dir;
+        hl_dir_stream_retain(fd_table[guest_fd].dir);
     }
     /* FD_DEVICE's non-owning registry pointer must carry so fstat on the dup
      * keeps the Linux device numbers (V6). */
@@ -1075,19 +1077,9 @@ int64_t sys_dup3(int oldfd, int newfd, int linux_flags) {
         fd_table[newfd].dir = dup3_src_dir;
     }
 
-    /* For directory FDs, create a fresh DIR* for the new entry.
-     * dup() only duplicates the kernel fd — the C library DIR*
-     * (used by our getdents64 emulation via readdir) must be
-     * created separately to maintain independent directory state. */
     if (fd_table[oldfd].type == FD_DIR) {
-        int dir_fd = dup(new_host_fd);
-        if (dir_fd >= 0) {
-            DIR *dir = fdopendir(dir_fd);
-            if (dir)
-                fd_table[newfd].dir = dir;
-            else
-                close(dir_fd);
-        }
+        fd_table[newfd].dir = fd_table[oldfd].dir;
+        hl_dir_stream_retain(fd_table[newfd].dir);
     }
     /* Carry flock(2)-namespace membership across the dup (see sys_dup).
      * The overwriting fd_alloc_at() above already retired whatever the
@@ -1169,16 +1161,9 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
         }
         if (cmd == 1030)
             fd_table[gfd].linux_flags |= LINUX_O_CLOEXEC;
-        /* Create fresh DIR* for directory FDs (see sys_dup3 comment) */
         if (fd_table[fd].type == FD_DIR) {
-            int dir_fd = dup(new_host);
-            if (dir_fd >= 0) {
-                DIR *dir = fdopendir(dir_fd);
-                if (dir)
-                    fd_table[gfd].dir = dir;
-                else
-                    close(dir_fd);
-            }
+            fd_table[gfd].dir = fd_table[fd].dir;
+            hl_dir_stream_retain(fd_table[gfd].dir);
         }
         /* Carry flock(2)-namespace membership across the dup (see sys_dup) */
         pthread_mutex_lock(&fd_lock);
@@ -1351,6 +1336,32 @@ int64_t sys_close_range(unsigned int first, unsigned int last,
 
 /* ---------- directory operations ---------- */
 
+hl_dir_stream_t *hl_dir_stream_new(void *stream) {
+    hl_dir_stream_t *state = malloc(sizeof(*state));
+    if (!state) return NULL;
+    int rc = pthread_mutex_init(&state->lock, NULL);
+    if (rc) {
+        free(state);
+        errno = rc;
+        return NULL;
+    }
+    atomic_init(&state->refs, 1);
+    state->stream = stream;
+    return state;
+}
+
+void hl_dir_stream_retain(hl_dir_stream_t *state) {
+    if (state) atomic_fetch_add(&state->refs, 1);
+}
+
+void hl_dir_stream_release(hl_dir_stream_t *state) {
+    if (state && atomic_fetch_sub(&state->refs, 1) == 1) {
+        closedir(state->stream);
+        pthread_mutex_destroy(&state->lock);
+        free(state);
+    }
+}
+
 /* getdents64: read directory entries from a guest directory fd.
  * Uses the persistent DIR* stored in fd_table (created by openat). */
 int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
@@ -1388,12 +1399,20 @@ int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
         return (int64_t)pos;
     }
 
-    DIR *dir = (DIR *)fd_table[fd].dir;
-    if (!dir) return -LINUX_ENOTDIR;
+    pthread_mutex_lock(&fd_lock);
+    hl_dir_stream_t *state = fd_table[fd].type == FD_DIR ? fd_table[fd].dir : NULL;
+    hl_dir_stream_retain(state);
+    pthread_mutex_unlock(&fd_lock);
+    if (!state) return -LINUX_ENOTDIR;
+    DIR *dir = state->stream;
 
-    if (!guest_ptr(g, buf_gva)) return -LINUX_EFAULT;
+    if (!guest_ptr(g, buf_gva)) {
+        hl_dir_stream_release(state);
+        return -LINUX_EFAULT;
+    }
 
     size_t guest_pos = 0;
+    int64_t result;
     struct dirent *de;
 
     /* Temp buffer for dirent serialization — max dirent64 is 280 bytes
@@ -1402,6 +1421,7 @@ int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
      * 2MB block crossings that raw memcpy into guest_ptr() cannot. */
     uint8_t entry_buf[280];
 
+    pthread_mutex_lock(&state->lock);
     while (1) {
         /* Save position BEFORE readdir so we can rewind if the entry
          * doesn't fit.  macOS telldir returns an opaque cookie —
@@ -1440,13 +1460,19 @@ int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
         if (pad_start < reclen)
             memset(entry_buf + pad_start, 0, reclen - pad_start);
 
-        if (guest_write(g, buf_gva + guest_pos, entry_buf, reclen) < 0)
-            return guest_pos > 0 ? (int64_t)guest_pos : -LINUX_EFAULT;
+        if (guest_write(g, buf_gva + guest_pos, entry_buf, reclen) < 0) {
+            result = guest_pos > 0 ? (int64_t)guest_pos : -LINUX_EFAULT;
+            goto out;
+        }
 
         guest_pos += reclen;
     }
 
-    return (int64_t)guest_pos;
+    result = (int64_t)guest_pos;
+out:
+    pthread_mutex_unlock(&state->lock);
+    hl_dir_stream_release(state);
+    return result;
 }
 
 int64_t sys_chdir(guest_t *g, uint64_t path_gva) {
@@ -1547,24 +1573,31 @@ int64_t sys_lseek(int fd, int64_t offset, int whence) {
      * two-pass readdir (count, rewind, re-read); without this, the
      * second pass is empty → open_dir fails → infinite tryagain on
      * "/" → UI hang/freeze on "Add file". */
-    if (fd >= 0 && fd < FD_TABLE_SIZE &&
-        fd_table[fd].type == FD_DIR && fd_table[fd].dir) {
-        DIR *dir = (DIR *)fd_table[fd].dir;
+    pthread_mutex_lock(&fd_lock);
+    hl_dir_stream_t *state = fd >= 0 && fd < FD_TABLE_SIZE &&
+                             fd_table[fd].type == FD_DIR ? fd_table[fd].dir : NULL;
+    hl_dir_stream_retain(state);
+    pthread_mutex_unlock(&fd_lock);
+    if (state) {
+        DIR *dir = state->stream;
+        int64_t result;
+        pthread_mutex_lock(&state->lock);
         if (whence == SEEK_SET && offset == 0) {
             rewinddir(dir);
-            return 0;
-        }
-        if (whence == SEEK_CUR && offset == 0) {
+            result = 0;
+        } else if (whence == SEEK_CUR && offset == 0) {
             /* telldir cookie — opaque; musl may probe position */
-            return (int64_t)telldir(dir);
-        }
-        if (whence == SEEK_SET) {
+            result = (int64_t)telldir(dir);
+        } else if (whence == SEEK_SET) {
             /* Opaque d_off from a prior getdents64 d_off field */
             seekdir(dir, (long)offset);
-            return offset;
+            result = offset;
+        } else {
+            result = -LINUX_EINVAL;
         }
-        /* SEEK_END / SEEK_CUR nonzero: not meaningful for DIR* */
-        return -LINUX_EINVAL;
+        pthread_mutex_unlock(&state->lock);
+        hl_dir_stream_release(state);
+        return result;
     }
 
     off_t ret = lseek(host_fd, offset, whence);

@@ -594,7 +594,14 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
                         if (dir_fd >= 0) {
                             DIR *dir = fdopendir(dir_fd);
                             if (dir) {
-                                fd_table[gfd].dir = dir;
+                                hl_dir_stream_t *state = hl_dir_stream_new(dir);
+                                if (state)
+                                    fd_table[gfd].dir = state;
+                                else {
+                                    closedir(dir);
+                                    fprintf(stderr, "hl: fork-child: directory allocation failed\n");
+                                    return -1;
+                                }
                             } else {
                                 close(dir_fd);
                                 fprintf(stderr, "hl: fork-child: fdopendir "
