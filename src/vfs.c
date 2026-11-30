@@ -882,6 +882,34 @@ void hl_vfs_fork_export(hl_vfs_t *dst) {
     pthread_mutex_unlock(&vfs_lock);
 }
 
+static void vfs_copy_active(hl_vfs_t *dst, const hl_vfs_t *src) {
+    dst->mode = src->mode;
+    dst->nmounts = src->nmounts;
+    memcpy(dst->mounts, src->mounts,
+           (size_t)src->nmounts * sizeof(src->mounts[0]));
+    size_t tail = offsetof(hl_vfs_t, cwd);
+    memcpy((char *)dst + tail, (const char *)src + tail, sizeof(*dst) - tail);
+}
+
+int hl_vfs_fork_export_compact(hl_vfs_t *dst) {
+    if (!dst) return -1;
+    pthread_mutex_lock(&vfs_lock);
+    if (g_vfs.nmounts < 0 || g_vfs.nmounts > HL_VFS_MAX_MOUNTS) {
+        pthread_mutex_unlock(&vfs_lock);
+        return -1;
+    }
+    vfs_copy_active(dst, &g_vfs);
+    pthread_mutex_unlock(&vfs_lock);
+    return 0;
+}
+
+void hl_vfs_fork_import_compact(const hl_vfs_t *src) {
+    pthread_mutex_lock(&vfs_lock);
+    vfs_copy_active(&g_vfs, src);
+    g_vfs_inited = 1;
+    pthread_mutex_unlock(&vfs_lock);
+}
+
 void hl_vfs_fork_import(const hl_vfs_t *src) {
     if (!src) return;
     pthread_mutex_lock(&vfs_lock);

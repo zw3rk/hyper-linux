@@ -79,7 +79,7 @@ int fork_vfork_detach(guest_t *g) {
 /* Magic values for IPC frame delimiters */
 #define IPC_MAGIC_HEADER  0x484C464BU  /* "HLFK" */
 #define IPC_MAGIC_SENTINEL 0x484C4F4BU /* "HLOK" */
-#define IPC_VERSION       10 /* v10: shared process registry */
+#define IPC_VERSION       11 /* v11: compact vfork VFS snapshot */
 #define IPC_FD_HAS_OBJECT 1            /* ipc_fd_entry_t.pad: synthetic open-file follows */
 #define IPC_FD_RECREATE_EPOLL 2        /* ipc_fd_entry_t.pad: epoll state follows */
 
@@ -697,7 +697,27 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
     }
 
     /* VFS config reconstruction */
-    {
+    if (hdr.vfork) {
+        hl_vfs_t *vfs_snap = calloc(1, sizeof(*vfs_snap));
+        if (!vfs_snap) { guest_destroy(&g); return 1; }
+        int32_t nmounts;
+        size_t tail = sizeof(*vfs_snap) - offsetof(hl_vfs_t, cwd);
+        void *tail_data = (char *)vfs_snap + offsetof(hl_vfs_t, cwd);
+        if (ipc_read_all(ipc_fd, &vfs_snap->mode, sizeof(vfs_snap->mode)) < 0 ||
+            ipc_read_all(ipc_fd, &nmounts, sizeof(nmounts)) < 0 ||
+            nmounts < 0 || nmounts > HL_VFS_MAX_MOUNTS ||
+            ipc_read_all(ipc_fd, vfs_snap->mounts,
+                         (size_t)nmounts * sizeof(vfs_snap->mounts[0])) < 0 ||
+            ipc_read_all(ipc_fd, tail_data, tail) < 0) {
+            fprintf(stderr, "hl: fork-child: invalid compact VFS config\n");
+            free(vfs_snap);
+            guest_destroy(&g);
+            return 1;
+        }
+        vfs_snap->nmounts = nmounts;
+        hl_vfs_fork_import_compact(vfs_snap);
+        free(vfs_snap);
+    } else {
         hl_vfs_t vfs_snap;
         if (ipc_read_all(ipc_fd, &vfs_snap, sizeof(vfs_snap)) < 0) {
             fprintf(stderr, "hl: fork-child: failed to read VFS config\n");
@@ -2165,8 +2185,30 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
             close(ipc_sock);
             return -LINUX_ENOMEM;
         }
-        hl_vfs_fork_export(vfs_snap);
-        int werr = ipc_write_all(ipc_sock, vfs_snap, sizeof(*vfs_snap));
+        int werr;
+        if (is_vfork) {
+            if (hl_vfs_fork_export_compact(vfs_snap) < 0) {
+                fprintf(stderr, "hl: clone: invalid VFS mount count\n");
+                free(vfs_snap);
+                close(ipc_sock);
+                return -LINUX_EINVAL;
+            }
+            int32_t nmounts = vfs_snap->nmounts;
+            size_t mounts_size = (size_t)nmounts * sizeof(vfs_snap->mounts[0]);
+            size_t tail = sizeof(*vfs_snap) - offsetof(hl_vfs_t, cwd);
+            void *tail_data = (char *)vfs_snap + offsetof(hl_vfs_t, cwd);
+            werr = ipc_write_all(ipc_sock, &vfs_snap->mode, sizeof(vfs_snap->mode)) < 0 ||
+                   ipc_write_all(ipc_sock, &nmounts, sizeof(nmounts)) < 0 ||
+                   ipc_write_all(ipc_sock, vfs_snap->mounts, mounts_size) < 0 ||
+                   ipc_write_all(ipc_sock, tail_data, tail) < 0 ? -1 : 0;
+            if (hl_trace_on(HL_TRACE_FORK))
+                hl_trace(HL_TRACE_FORK, "vfork VFS bytes=%zu (full=%zu)",
+                         sizeof(vfs_snap->mode) + sizeof(nmounts) + mounts_size + tail,
+                         sizeof(*vfs_snap));
+        } else {
+            hl_vfs_fork_export(vfs_snap);
+            werr = ipc_write_all(ipc_sock, vfs_snap, sizeof(*vfs_snap));
+        }
         free(vfs_snap);
         if (werr < 0) {
             close(ipc_sock);

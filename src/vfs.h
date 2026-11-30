@@ -107,6 +107,8 @@ int hl_vfs_apply_app_profile(const char *host_home);
 
 /* Fork: deep-copy mount table + cwd into child struct. */
 void hl_vfs_fork_export(hl_vfs_t *dst);
+int hl_vfs_fork_export_compact(hl_vfs_t *dst);
+void hl_vfs_fork_import_compact(const hl_vfs_t *src);
 void hl_vfs_fork_import(const hl_vfs_t *src);
 
 /* Parse --fs-mode=legacy|rooted */
