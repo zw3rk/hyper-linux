@@ -265,14 +265,13 @@ static inline uint64_t guest_ipa(const guest_t *g, uint64_t offset) {
  * ipa_bits: IPA width for HVF VM (0 = auto-detect).
  * Returns 0 on success, -1 on failure. */
 int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits, int is_rosetta);
+int guest_precreate_vm(uint32_t ipa_bits);
 
-/* Initialize guest from a POSIX shared memory fd (COW fork path).
- * Maps shm_fd MAP_PRIVATE (copy-on-write), creates HVF VM, maps to
- * hypervisor. The child gets an instant COW snapshot of parent's guest
- * memory without copying. shm_fd is closed after mapping.
+/* Initialize guest from a file backing, retaining the fd for shared mappings.
  * Returns 0 on success, -1 on failure. */
 int guest_init_from_shm(guest_t *g, int shm_fd, uint64_t size,
-                         uint32_t ipa_bits);
+                         uint32_t ipa_bits, int shared);
+int guest_detach_vfork(guest_t *g);
 
 /* Register a VA alias for a non-identity-mapped region. Allows syscall
  * handlers (guest_ptr/read/write) to resolve high virtual addresses

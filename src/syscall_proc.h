@@ -22,11 +22,23 @@
 /* ---------- Process state ---------- */
 
 /* Initialize the process subsystem. */
-void proc_init(void);
+int proc_init(void);
+int proc_registry_fd(void);
+int proc_registry_attach(int fd);
+#define HL_FORK_POOL_MAX 1024
+int proc_pool_claim(int limit);
+int proc_pool_release(int slot);
+int proc_pool_has_capacity(int limit);
+int proc_registry_add(int64_t guest_pid, pid_t host_pid, const char *path);
+int proc_registry_exe(int64_t guest_pid, char *path, size_t size);
 
 /* Get/set current guest PID and PPID. */
 int64_t proc_get_pid(void);
 int64_t proc_get_ppid(void);
+int64_t proc_getpgid(int pid);
+int64_t proc_setpgid(int pid, int pgid);
+int64_t proc_setsid(void);
+void proc_mark_exec(void);
 
 /* Store shim blob pointer/size (called from hl.c at startup).
  * Avoids #including shim_blob.h in this module. */
@@ -91,6 +103,7 @@ typedef struct {
     int64_t guest_pid;  /* Guest-visible PID assigned to child */
     int     exited;     /* 1 if child has exited */
     int     exit_status;/* wait status (as returned by waitpid) */
+    int     exit_notified;
 } proc_entry_t;
 
 /* Register a child process in the process table.

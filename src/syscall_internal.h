@@ -15,6 +15,7 @@
  *   5. thread_lock  (thread.c)      — thread table
  *   5a. sfd_lock    (syscall_fd.c)  — special fd (never held with thread_lock)
  *   6. pid_lock     (syscall_proc.c) — process table / wait state
+ *   6a. registry_mutex (syscall_proc.c) — process registry; leaf
  *   7. futex bucket (futex.c)       — per-bucket, index-ordered if >1
  *   7. inotify_lock (syscall_inotify.c) — inotify watch table
  *
@@ -39,8 +40,21 @@
 #ifndef SYSCALL_INTERNAL_H
 #define SYSCALL_INTERNAL_H
 
-#include "syscall.h"
+#include <stdatomic.h>
 #include <pthread.h>
+
+typedef struct {
+    atomic_uint refs;
+    pthread_mutex_t lock;
+    void *stream;
+} hl_dir_stream_t;
+
+hl_dir_stream_t *hl_dir_stream_new(void *stream);
+void hl_dir_stream_retain(hl_dir_stream_t *state);
+void hl_dir_stream_release(hl_dir_stream_t *state);
+
+#include "syscall.h"
+#include <sys/types.h>
 
 /* ---------- Named constants ---------- */
 
@@ -115,12 +129,75 @@ int mac_to_linux_status_flags(int mac_flags);
 /* Translate Linux status flags (F_SETFL arg) to macOS equivalents. */
 int linux_to_mac_status_flags(int linux_flags);
 
+/* Translate a Linux fcntl(2) F_*LK lock type (struct flock.l_type:
+ * F_RDLCK=0, F_WRLCK=1, F_UNLCK=2) to the macOS equivalent
+ * (F_RDLCK=1, F_WRLCK=3, F_UNLCK=2); -1 if unknown.  Used by
+ * sys_fcntl F_SETLK/F_SETLKW and by flock_ns.c. */
+int linux_to_mac_flock_type(int linux_type);
+
+/* Translate a macOS fcntl(2) lock type back to the Linux equivalent;
+ * -1 if unknown.  Used by sys_fcntl F_GETLK write-back. */
+int mac_to_linux_flock_type(int mac_type);
+
 /* ---------- Global verbose flag ---------- */
 /* Set once by hl.c main() from --verbose. Used by detached threads
  * (rosettad handler) that don't have access to a guest_t. For code
  * running in syscall context, prefer g->verbose instead. */
 extern int hl_verbose;
 extern int hl_watchdog_timeout_sec;
+extern int hl_umask_dir;
+extern int hl_umask_file;
+
+/* ---------- Guest identity mapping ----------
+ * Upstream hl presents a fixed guest identity (uid/gid 1000/1000) and
+ * passes host ownership through.  hl.c models user namespaces instead:
+ *   - --user UID[:GID] sets the process's current guest uid/gid
+ *     (what getuid/geteuid/getresuid, the /proc status lines and
+ *     getgroups report; default 1000/1000, the upstream behavior).
+ *     It also
+ *     implies a one-wide "self" entry mapping the invoking host user
+ *     (captured at set() time) to that guest uid/gid.
+ *   - --map-uid HOST:GUEST[:COUNT[:GUEST_COUNT]] / --map-gid add
+ *     uid_map-style range entries (host/outer first; one COUNT
+ *     widens both sides, two give per-side widths, so a range can
+ *     map to a single uid/gid and back).
+ * Translations are bidirectional; in an asymmetric entry the reverse
+ * direction collapses to the range start.  First explicit entry wins,
+ * then the self entry, then pass-through; (uid_t)-1 (chown "keep
+ * owner") always passes through.  With a mapping active,
+ * stat(2)/statx(2) ownership translates host -> guest, chown(2)
+ * translates guest -> host, and a guest-root chown the non-root host
+ * cannot perform is reported as succeeding (level-0 fake, cf. the
+ * mknod fake). */
+typedef struct {
+    uint32_t host_start;
+    uint32_t guest_start;
+    uint32_t host_count;
+    uint32_t guest_count;
+} hl_id_map_t;
+
+void     hl_id_set(uint32_t uid, uint32_t gid);
+/* Did --user actually appear on the command line (implicit self
+ * entry present)?  Distinct from hl_id_mapped(), which is true with
+ * explicit map entries alone; only the former justifies a child
+ * --user flag. */
+int      hl_id_user_set(void);
+int      hl_id_mapped(void);
+uint32_t hl_id_guest_uid(void);
+uint32_t hl_id_guest_gid(void);
+int      hl_id_map_uid_add(uint32_t host_start, uint32_t guest_start,
+                           uint32_t host_count, uint32_t guest_count);
+int      hl_id_map_gid_add(uint32_t host_start, uint32_t guest_start,
+                           uint32_t host_count, uint32_t guest_count);
+uint32_t hl_id_host_to_guest_uid(uid_t host_uid);
+uint32_t hl_id_host_to_guest_gid(gid_t host_gid);
+uint32_t hl_id_guest_to_host_uid(uint32_t guest_uid);
+uint32_t hl_id_guest_to_host_gid(uint32_t guest_gid);
+/* Enumerate the explicit (non-self) map entries, for fork-child argv. */
+int      hl_id_uid_map_count(void);
+int      hl_id_uid_map_get(int i, hl_id_map_t *out);
+int      hl_id_gid_map_count(void);
+int      hl_id_gid_map_get(int i, hl_id_map_t *out);
 
 /* ---------- Guest memory helpers (from guest.h, used by net module) ---------- */
 /* These are already declared in guest.h but listed here for reference:

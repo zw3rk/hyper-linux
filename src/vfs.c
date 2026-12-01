@@ -34,6 +34,7 @@ void hl_vfs_init_defaults(void) {
         memset(&g_vfs, 0, sizeof(g_vfs));
         g_vfs.mode = HL_FS_LEGACY;
         snprintf(g_vfs.cwd, sizeof(g_vfs.cwd), "/");
+        snprintf(g_vfs.root, sizeof(g_vfs.root), "/");
         snprintf(g_vfs.guest_home, sizeof(g_vfs.guest_home), "/root");
         g_vfs.next_mount_id = 1;
         g_vfs_inited = 1;
@@ -46,6 +47,7 @@ void hl_vfs_reset(void) {
     memset(&g_vfs, 0, sizeof(g_vfs));
     g_vfs.mode = HL_FS_LEGACY;
     snprintf(g_vfs.cwd, sizeof(g_vfs.cwd), "/");
+    snprintf(g_vfs.root, sizeof(g_vfs.root), "/");
     g_vfs.next_mount_id = 1;
     g_vfs_inited = 1;
     pthread_mutex_unlock(&vfs_lock);
@@ -118,6 +120,48 @@ void hl_vfs_cwd_copy(char *out, size_t out_sz) {
     pthread_mutex_lock(&vfs_lock);
     snprintf(out, out_sz, "%s", v->cwd);
     pthread_mutex_unlock(&vfs_lock);
+}
+
+static int path_in_root(const char *path, const char *root) {
+    size_t n = strlen(root);
+    return n == 1 || (strncmp(path, root, n) == 0 &&
+                      (path[n] == '\0' || path[n] == '/'));
+}
+
+int hl_vfs_set_root(const char *guest_abs) {
+    if (!guest_abs || guest_abs[0] != '/' ||
+        strlen(guest_abs) >= HL_VFS_PATH_MAX)
+        return -LINUX_EINVAL;
+    hl_vfs_t *v = hl_vfs_get();
+    pthread_mutex_lock(&vfs_lock);
+    snprintf(v->root, sizeof(v->root), "%s", guest_abs);
+    pthread_mutex_unlock(&vfs_lock);
+    return 0;
+}
+
+int hl_vfs_chrooted(void) {
+    hl_vfs_t *v = hl_vfs_get();
+    pthread_mutex_lock(&vfs_lock);
+    int result = v->mode == HL_FS_ROOTED && strcmp(v->root, "/") != 0;
+    pthread_mutex_unlock(&vfs_lock);
+    return result;
+}
+
+int hl_vfs_visible_path(const char *guest_abs, char *out, size_t out_sz) {
+    hl_vfs_t *v = hl_vfs_get();
+    pthread_mutex_lock(&vfs_lock);
+    if (!path_in_root(guest_abs, v->root)) {
+        pthread_mutex_unlock(&vfs_lock);
+        return -LINUX_ENOENT;
+    }
+    const char *visible = guest_abs;
+    if (strcmp(v->root, "/") != 0) {
+        visible += strlen(v->root);
+        if (!*visible) visible = "/";
+    }
+    int n = snprintf(out, out_sz, "%s", visible);
+    pthread_mutex_unlock(&vfs_lock);
+    return n < 0 || (size_t)n >= out_sz ? -LINUX_ENAMETOOLONG : 0;
 }
 
 static void strip_trailing_slash(char *s) {
@@ -281,38 +325,36 @@ static const hl_mount_t *find_mount(const hl_vfs_t *v, const char *guest_abs) {
     return best;
 }
 
-static int join_path(char *dst, size_t dstsz, const char *a, const char *b) {
-    if (!b || !b[0]) {
-        snprintf(dst, dstsz, "%s", a);
-        return 0;
-    }
-    if (b[0] == '/') {
-        snprintf(dst, dstsz, "%s", b);
-        return 0;
-    }
-    size_t al = strlen(a);
-    if (al == 1 && a[0] == '/')
-        snprintf(dst, dstsz, "/%s", b);
-    else
-        snprintf(dst, dstsz, "%s/%s", a, b);
-    return 0;
-}
-
 /* Normalize guest path: resolve . and .. within the string; no host I/O. */
-static int normalize_guest(char *path) {
+static int normalize_guest_at_root(char *path, const char *root) {
     char out[HL_VFS_PATH_MAX];
     char *components[256];
+    char *root_components[256];
     int n = 0;
+    int root_n = 0;
     if (path[0] != '/') return -1;
 
     char tmp[HL_VFS_PATH_MAX];
+    char root_tmp[HL_VFS_PATH_MAX];
     snprintf(tmp, sizeof(tmp), "%s", path);
 
     char *save = NULL;
+    if (root) {
+        snprintf(root_tmp, sizeof(root_tmp), "%s", root);
+        for (char *tok = strtok_r(root_tmp, "/", &save); tok;
+             tok = strtok_r(NULL, "/", &save)) {
+            if (root_n >= 256) return -1;
+            root_components[root_n++] = tok;
+        }
+    }
+    save = NULL;
     for (char *tok = strtok_r(tmp, "/", &save); tok; tok = strtok_r(NULL, "/", &save)) {
         if (strcmp(tok, ".") == 0) continue;
         if (strcmp(tok, "..") == 0) {
-            if (n > 0) n--;
+            int at_root = root && n == root_n;
+            for (int i = 0; at_root && i < n; i++)
+                at_root = strcmp(components[i], root_components[i]) == 0;
+            if (n > 0 && !at_root) n--;
             continue;
         }
         /* Silently dropping components past the cap while ".." still
@@ -337,6 +379,35 @@ static int normalize_guest(char *path) {
     }
     snprintf(path, HL_VFS_PATH_MAX, "%s", out);
     return 0;
+}
+
+static int normalize_guest(char *path) {
+    return normalize_guest_at_root(path, NULL);
+}
+
+static int rooted_path(char *out, const char *root, const char *base,
+                       const char *path) {
+    char visible[HL_VFS_PATH_MAX];
+    if (path[0] == '/') {
+        if (snprintf(visible, sizeof(visible), "%s", path) >= (int)sizeof(visible))
+            return -LINUX_ENAMETOOLONG;
+    } else if (path_in_root(base, root)) {
+        const char *relative = strcmp(root, "/") == 0 ? base : base + strlen(root);
+        if (!*relative) relative = "/";
+        if (snprintf(visible, sizeof(visible), "%s/%s", relative, path) >=
+            (int)sizeof(visible))
+            return -LINUX_ENAMETOOLONG;
+    } else {
+        if (snprintf(out, HL_VFS_PATH_MAX, "%s/%s", base, path) >= HL_VFS_PATH_MAX)
+            return -LINUX_ENAMETOOLONG;
+        return normalize_guest_at_root(out, root) < 0 ? -LINUX_EINVAL : 0;
+    }
+    if (normalize_guest(visible) < 0) return -LINUX_EINVAL;
+    int n = strcmp(root, "/") == 0
+        ? snprintf(out, HL_VFS_PATH_MAX, "%s", visible)
+        : snprintf(out, HL_VFS_PATH_MAX, "%s%s", root,
+                   strcmp(visible, "/") == 0 ? "" : visible);
+    return n < 0 || n >= HL_VFS_PATH_MAX ? -LINUX_ENAMETOOLONG : 0;
 }
 
 /* Read-only synthetic directory: "/" and the interior path components that
@@ -522,22 +593,20 @@ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
         return 0;
     }
 
-    char base[HL_VFS_PATH_MAX];
+    char base[HL_VFS_PATH_MAX], root[HL_VFS_PATH_MAX];
+    pthread_mutex_lock(&vfs_lock);
+    snprintf(root, sizeof(root), "%s", v->root);
+    pthread_mutex_unlock(&vfs_lock);
     if (guest_path[0] == '/') {
-        snprintf(base, sizeof(base), "%s", guest_path);
+        snprintf(base, sizeof(base), "/");
     } else if (dirfd_guest == LINUX_AT_FDCWD) {
-        char cwd_snap[HL_VFS_PATH_MAX];
-        hl_vfs_cwd_copy(cwd_snap, sizeof(cwd_snap));
-        join_path(base, sizeof(base), cwd_snap, guest_path);
+        hl_vfs_cwd_copy(base, sizeof(base));
     } else {
-        char dirbase[HL_VFS_PATH_MAX];
-        int drc = dirfd_guest_path(dirfd_guest, dirbase, sizeof(dirbase));
+        int drc = dirfd_guest_path(dirfd_guest, base, sizeof(base));
         if (drc < 0) return drc;
-        join_path(base, sizeof(base), dirbase, guest_path);
     }
-
-    if (normalize_guest(base) < 0) return -LINUX_EINVAL;
-    snprintf(out->guest_abs, sizeof(out->guest_abs), "%s", base);
+    int prc = rooted_path(out->guest_abs, root, base, guest_path);
+    if (prc < 0) return prc;
 
     /* Symlink walk (bounded). For create_mode, do not require final exists. */
     int links = 0;
@@ -589,6 +658,59 @@ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
         if (need < 0 || (size_t)need >= sizeof(out->host_path))
             return -LINUX_ENAMETOOLONG;
 
+        char walk[HL_VFS_PATH_MAX];
+        snprintf(walk, sizeof(walk), "%s", out->host_path);
+        size_t host_start = strlen(walk) - strlen(suffix);
+        size_t guest_start = (size_t)(suffix - out->guest_abs);
+        char *component = walk + host_start;
+        int restart = 0;
+        while (*component) {
+            char *end = strchr(component, '/');
+            if (!end) end = walk + strlen(walk);
+            char separator = *end;
+            *end = '\0';
+            struct stat st;
+            if (lstat(walk, &st) < 0) {
+                int saved = errno;
+                *end = separator;
+                if (saved != ENOENT && saved != ENOTDIR) {
+                    errno = saved;
+                    return linux_errno();
+                }
+                break;
+            }
+            if (S_ISLNK(st.st_mode) && (separator || follow_final_symlink)) {
+                char linkbuf[HL_VFS_PATH_MAX];
+                ssize_t nr = readlink(walk, linkbuf, sizeof(linkbuf) - 1);
+                if (nr < 0) return linux_errno();
+                if (nr == sizeof(linkbuf) - 1) return -LINUX_ENAMETOOLONG;
+                linkbuf[nr] = '\0';
+                size_t guest_end = guest_start + (size_t)(end - walk) - host_start;
+                char gparent[HL_VFS_PATH_MAX], target[HL_VFS_PATH_MAX];
+                memcpy(gparent, out->guest_abs, guest_end);
+                gparent[guest_end] = '\0';
+                char *gs = strrchr(gparent, '/');
+                if (gs && gs != gparent) *gs = '\0';
+                else snprintf(gparent, sizeof(gparent), "/");
+                prc = rooted_path(target, root, gparent, linkbuf);
+                if (prc < 0) return prc;
+                char next[HL_VFS_PATH_MAX];
+                need = snprintf(next, sizeof(next), "%s%s", target,
+                                out->guest_abs + guest_end);
+                if (need < 0 || (size_t)need >= sizeof(next))
+                    return -LINUX_ENAMETOOLONG;
+                if (normalize_guest(next) < 0) return -LINUX_EINVAL;
+                snprintf(out->guest_abs, sizeof(out->guest_abs), "%s", next);
+                links++;
+                restart = 1;
+                break;
+            }
+            *end = separator;
+            if (!separator) break;
+            component = end + 1;
+        }
+        if (restart) continue;
+
         /* Parent + leaf */
         char *slash = strrchr(out->host_path, '/');
         if (slash && slash != out->host_path) {
@@ -601,22 +723,7 @@ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
             snprintf(out->leaf, sizeof(out->leaf), "%s", out->host_path);
         }
 
-        /* Containment check.
-         *
-         * host_path is built by string concatenation, and only the FINAL
-         * component is inspected for symlinks below — every interior
-         * component is resolved by the host kernel with host semantics. A
-         * symlink planted inside a bind (the guest can create one itself
-         * via symlinkat) therefore escaped the mount entirely:
-         *   ln -s / esc && cat /home/user/esc/etc/passwd
-         * read the host's /etc/passwd.
-         *
-         * Canonicalize the parent directory and require it to stay inside
-         * the mount root. The parent is used rather than the full path so
-         * that creating a new leaf still works. Mount roots are themselves
-         * canonicalized in hl_vfs_add_bind(), so this is a plain prefix
-         * test. A parent that does not exist yet cannot have been
-         * subverted, so a realpath() failure is not treated as an escape. */
+        /* Recheck containment after walking guest symlinks. */
         if (!path_within_mount(out->host_path, out->host_parent, m->host_path)) {
             out->phase = 3; /* containment */
             if (hl_trace_on(HL_TRACE_FS))
@@ -626,35 +733,6 @@ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
             return -LINUX_EACCES;
         }
 
-        struct stat st;
-        if (lstat(out->host_path, &st) == 0 && S_ISLNK(st.st_mode)) {
-            /* The caller wants the link itself, not its target: readlink,
-             * lstat, unlink, rename, symlink, O_NOFOLLOW. Stop here and
-             * return the link's own path. Following it here made `rm link`
-             * delete the target and readlink() fail with EINVAL. */
-            if (!follow_final_symlink)
-                break;
-            char linkbuf[HL_VFS_PATH_MAX];
-            ssize_t nr = readlink(out->host_path, linkbuf, sizeof(linkbuf) - 1);
-            if (nr < 0) return -LINUX_EIO;
-            linkbuf[nr] = '\0';
-            if (linkbuf[0] == '/') {
-                /* Guest-absolute semantics: restart at guest root mapping.
-                 * Interpret absolute symlink as guest path. */
-                snprintf(out->guest_abs, sizeof(out->guest_abs), "%s", linkbuf);
-            } else {
-                /* Relative to parent guest dir */
-                char gparent[HL_VFS_PATH_MAX];
-                snprintf(gparent, sizeof(gparent), "%s", out->guest_abs);
-                char *gs = strrchr(gparent, '/');
-                if (gs && gs != gparent) *gs = '\0';
-                else snprintf(gparent, sizeof(gparent), "/");
-                join_path(out->guest_abs, sizeof(out->guest_abs), gparent, linkbuf);
-            }
-            if (normalize_guest(out->guest_abs) < 0) return -LINUX_EINVAL;
-            links++;
-            continue;
-        }
         break;
     }
     if (links >= HL_VFS_MAX_SYMLINKS) return -LINUX_ELOOP;
@@ -747,7 +825,8 @@ int hl_vfs_fchdir(int guest_fd) {
     struct stat dst;
     if (h >= 0 && fstat(h, &dst) == 0 && !S_ISDIR(dst.st_mode))
         return -LINUX_ENOTDIR;
-    if (fd_table[guest_fd].type != FD_DIR && h < 0)
+    if (fd_table[guest_fd].type != FD_DIR &&
+        fd_table[guest_fd].type != FD_VIRTUAL_DIR && h < 0)
         return -LINUX_ENOTDIR;
 
     char dirbase[HL_VFS_PATH_MAX];
@@ -763,11 +842,10 @@ int hl_vfs_getcwd(char *buf, size_t sz) {
         if (!getcwd(buf, sz)) return linux_errno();
         return 0;
     }
-    const char *cwd = hl_vfs_cwd();
-    size_t n = strlen(cwd) + 1;
-    if (n > sz) return -LINUX_ERANGE;
-    memcpy(buf, cwd, n);
-    return 0;
+    char cwd[HL_VFS_PATH_MAX];
+    hl_vfs_cwd_copy(cwd, sizeof(cwd));
+    int rc = hl_vfs_visible_path(cwd, buf, sz);
+    return rc == -LINUX_ENAMETOOLONG ? -LINUX_ERANGE : rc;
 }
 
 int hl_vfs_apply_app_profile(const char *host_home) {
@@ -801,6 +879,34 @@ void hl_vfs_fork_export(hl_vfs_t *dst) {
     if (!dst) return;
     pthread_mutex_lock(&vfs_lock);
     *dst = g_vfs;
+    pthread_mutex_unlock(&vfs_lock);
+}
+
+static void vfs_copy_active(hl_vfs_t *dst, const hl_vfs_t *src) {
+    dst->mode = src->mode;
+    dst->nmounts = src->nmounts;
+    memcpy(dst->mounts, src->mounts,
+           (size_t)src->nmounts * sizeof(src->mounts[0]));
+    size_t tail = offsetof(hl_vfs_t, cwd);
+    memcpy((char *)dst + tail, (const char *)src + tail, sizeof(*dst) - tail);
+}
+
+int hl_vfs_fork_export_compact(hl_vfs_t *dst) {
+    if (!dst) return -1;
+    pthread_mutex_lock(&vfs_lock);
+    if (g_vfs.nmounts < 0 || g_vfs.nmounts > HL_VFS_MAX_MOUNTS) {
+        pthread_mutex_unlock(&vfs_lock);
+        return -1;
+    }
+    vfs_copy_active(dst, &g_vfs);
+    pthread_mutex_unlock(&vfs_lock);
+    return 0;
+}
+
+void hl_vfs_fork_import_compact(const hl_vfs_t *src) {
+    pthread_mutex_lock(&vfs_lock);
+    vfs_copy_active(&g_vfs, src);
+    g_vfs_inited = 1;
     pthread_mutex_unlock(&vfs_lock);
 }
 

@@ -58,6 +58,17 @@ static int proc_synthetic_fd(const void *data, size_t len) {
     return fd;
 }
 
+static int proc_numeric_exe(const char *path, char *exe, size_t size) {
+    if (strncmp(path, "/proc/", 6) != 0 ||
+        path[6] < '1' || path[6] > '9') return -2;
+    char *end;
+    errno = 0;
+    long long pid = strtoll(path + 6, &end, 10);
+    if (strcmp(end, "/exe") != 0) return -2;
+    if (errno == ERANGE) { errno = ENOENT; return -1; }
+    return proc_registry_exe(pid, exe, size);
+}
+
 int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int mode) {
     (void)mode;
     (void)linux_flags;
@@ -107,8 +118,11 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
      * Rosetta opens this to read the x86_64 binary for JIT translation.
      * Unlike readlinkat (which returns the path string), openat needs
      * to return an actual file descriptor to the binary. */
-    if (strcmp(path, "/proc/self/exe") == 0) {
-        const char *exe = proc_get_elf_path();
+    char numeric_exe[LINUX_PATH_MAX];
+    int numeric = proc_numeric_exe(path, numeric_exe, sizeof(numeric_exe));
+    if (numeric == -1) return -1;
+    if (strcmp(path, "/proc/self/exe") == 0 || numeric == 0) {
+        const char *exe = numeric == 0 ? numeric_exe : proc_get_elf_path();
         if (!exe) { errno = ENOENT; return -1; }
         int fd = open(exe, O_RDONLY);
         return fd >= 0 ? fd : -1;
@@ -161,6 +175,8 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
         }
 
         int threads = thread_active_count();
+        uint32_t uid = hl_id_guest_uid();
+        uint32_t gid = hl_id_guest_gid();
         char buf[2048];
         int len = snprintf(buf, sizeof(buf),
             "Name:\t%.15s\n"
@@ -168,8 +184,8 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
             "Tgid:\t%lld\n"
             "Pid:\t%lld\n"
             "PPid:\t%lld\n"
-            "Uid:\t1000\t1000\t1000\t1000\n"
-            "Gid:\t1000\t1000\t1000\t1000\n"
+            "Uid:\t%u\t%u\t%u\t%u\n"
+            "Gid:\t%u\t%u\t%u\t%u\n"
             "VmPeak:\t%llu kB\n"
             "VmSize:\t%llu kB\n"
             "VmRSS:\t%llu kB\n"
@@ -178,6 +194,8 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
             (long long)proc_get_pid(),
             (long long)proc_get_pid(),
             (long long)proc_get_ppid(),
+            uid, uid, uid, uid,
+            gid, gid, gid, gid,
             (unsigned long long)vm_size_kb,
             (unsigned long long)vm_size_kb,
             (unsigned long long)vm_rss_kb,
@@ -690,6 +708,18 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
         return proc_synthetic_fd(buf, off);
     }
 
+    if (hl_vfs_mode() == HL_FS_ROOTED &&
+        (strcmp(path, "/etc/passwd") == 0 ||
+         strcmp(path, "/etc/group") == 0)) {
+        hl_vfs_resolve_t resolved;
+        int rc = hl_vfs_resolve_at(LINUX_AT_FDCWD, path, 0, 0, &resolved);
+        if (hl_vfs_chrooted() ||
+            (resolved.mount && !(resolved.mount->flags & HL_MOUNT_VIRTUAL)))
+            return -2;
+        if (rc < 0 && rc != -LINUX_ENOENT)
+            return -2;
+    }
+
     /* /etc/passwd -> synthetic passwd with root + current user */
     if (strcmp(path, "/etc/passwd") == 0) {
         char buf[512];
@@ -716,7 +746,21 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
     return -2;  /* Not intercepted */
 }
 
-int proc_intercept_stat(const char *path, struct stat *st) {
+int proc_intercept_stat(const char *path, struct stat *st, int nofollow) {
+    char numeric_exe[LINUX_PATH_MAX];
+    int numeric = proc_numeric_exe(path, numeric_exe, sizeof(numeric_exe));
+    if (numeric == -1) return -1;
+    if (numeric == 0) {
+        if (stat(numeric_exe, st) < 0) return -1;
+        if (nofollow) {
+            char link[LINUX_PATH_MAX];
+            int len = proc_intercept_readlink(path, link, sizeof(link));
+            if (len < 0) return -1;
+            st->st_mode = S_IFLNK | 0777;
+            st->st_size = len;
+        }
+        return 0;
+    }
     /* Intercept stat for /proc paths that we emulate via proc_intercept_open.
      * Without this, Haskell's getFileStatus on /proc/self/io fails before
      * it ever tries to open the file (GHC checks existence via stat first).
@@ -773,8 +817,11 @@ int proc_intercept_stat(const char *path, struct stat *st) {
 
 int proc_intercept_readlink(const char *path, char *buf, size_t bufsiz) {
     /* /proc/self/exe -> path of current ELF binary */
-    if (strcmp(path, "/proc/self/exe") == 0) {
-        const char *exe = proc_get_elf_path();
+    char numeric_exe[LINUX_PATH_MAX];
+    int numeric = proc_numeric_exe(path, numeric_exe, sizeof(numeric_exe));
+    if (numeric == -1) return -1;
+    if (strcmp(path, "/proc/self/exe") == 0 || numeric == 0) {
+        const char *exe = numeric == 0 ? numeric_exe : proc_get_elf_path();
         if (!exe) { errno = ENOENT; return -1; }
         /* Map back into the guest namespace, as /proc/self/cwd already
          * does. The raw host path leaks the host layout and username, and

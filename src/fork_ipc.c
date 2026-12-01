@@ -21,6 +21,7 @@
 #include "syscall_shm.h"     /* hl_shm_fork_export/import */
 #include "futex.h"           /* futex_wake_one */
 #include "fd_object.h"
+#include "flock_ns.h"
 #include "audio_oss.h"
 #include "audio.h"           /* hl_audio_backend_name */
 #include "vfs.h"
@@ -36,18 +37,55 @@
 #include <spawn.h>
 #include <sys/spawn.h>          /* POSIX_SPAWN_CLOEXEC_DEFAULT (macOS extension) */
 #include <sys/mman.h>
+#include <sys/clonefile.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <dirent.h>             /* fdopendir, for DIR* reconstruction in child */
 #include <sys/wait.h>
 #include <mach-o/dyld.h>
+#include <pthread.h>
+#include <time.h>
+
+static int vfork_notify_fd = -1;
+static int vfork_shared = 0;
+int hl_fork_pool_size = -1;
+static hv_vcpu_t pool_vcpu;
+static hv_vcpu_exit_t *pool_vexit;
+static int pool_vcpu_ready;
+
+static int fork_clone_backing(int fd) {
+    char dir[] = "/tmp/hl-fork-XXXXXX";
+    if (!mkdtemp(dir)) return -1;
+    char path[sizeof(dir) + 8];
+    snprintf(path, sizeof(path), "%s/clone", dir);
+    int result = -1;
+    if (fclonefileat(fd, AT_FDCWD, path, 0) == 0) {
+        result = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        if (unlink(path) < 0)
+            fprintf(stderr, "hl: failed to remove fork snapshot %s: %s\n",
+                    path, strerror(errno));
+    }
+    if (rmdir(dir) < 0)
+        fprintf(stderr, "hl: failed to remove fork snapshot dir %s: %s\n",
+                dir, strerror(errno));
+    return result;
+}
+
+int fork_vfork_detach(guest_t *g) {
+    if (vfork_notify_fd < 0) return 0;
+    if (vfork_shared && guest_detach_vfork(g) < 0) return -1;
+    close(vfork_notify_fd);
+    vfork_notify_fd = -1;
+    vfork_shared = 0;
+    return 0;
+}
 
 /* ---------- IPC Protocol for fork ---------- */
 
 /* Magic values for IPC frame delimiters */
 #define IPC_MAGIC_HEADER  0x484C464BU  /* "HLFK" */
 #define IPC_MAGIC_SENTINEL 0x484C4F4BU /* "HLOK" */
-#define IPC_VERSION       7            /* v7: recreate kqueue-backed epoll fds */
+#define IPC_VERSION       11 /* v11: compact vfork VFS snapshot */
 #define IPC_FD_HAS_OBJECT 1            /* ipc_fd_entry_t.pad: synthetic open-file follows */
 #define IPC_FD_RECREATE_EPOLL 2        /* ipc_fd_entry_t.pad: epoll state follows */
 
@@ -56,7 +94,7 @@ typedef struct {
     uint32_t magic;
     uint32_t version;        /* Protocol version for forward compatibility */
     uint32_t ipa_bits;       /* IPA width for HVF VM (e.g., 36, 40, 48) */
-    uint32_t has_shm;        /* Non-zero: shm fd follows (COW fork path) */
+    uint32_t has_shm;        /* 1: private snapshot, 2: shared vfork backing */
     int64_t  child_pid;
     int64_t  parent_pid;
     /* Guest state */
@@ -71,7 +109,7 @@ typedef struct {
     uint64_t ttbr0;
     /* Rosetta state (v3+) */
     uint32_t is_rosetta;     /* Non-zero when running x86_64 via rosetta */
-    uint32_t pad;
+    uint32_t vfork;
     uint64_t ttbr1;          /* TTBR1 value for kernel VA page tables */
     uint64_t kbuf_gpa;       /* GPA of kernel VA buffer in primary region */
     uint64_t mmap_rx_next;   /* RX mmap high-water mark */
@@ -302,6 +340,254 @@ static int recv_fds(int sock, int *fds, int max_count, int *out_count) {
     return 0;
 }
 
+static int spawn_fork_child(int ipc_fd, int verbose, int worker,
+                            uint32_t ipa, pid_t *pid) {
+    char self_path[LINUX_PATH_MAX];
+    uint32_t path_len = sizeof(self_path);
+    if (_NSGetExecutablePath(self_path, &path_len) != 0) return ENAMETOOLONG;
+    char fd_str[32], pool_str[16], registry_str[32], ipa_str[16];
+    char timeout_str[16], dir_str[8], file_str[8], user_str[32];
+    char maps[64][48];
+    snprintf(fd_str, sizeof(fd_str), "%d", ipc_fd);
+    snprintf(pool_str, sizeof(pool_str), "%d", hl_fork_pool_size);
+    snprintf(registry_str, sizeof(registry_str), "%d", proc_registry_fd());
+    snprintf(ipa_str, sizeof(ipa_str), "%u", ipa);
+    char *args[148];
+    int n = 0, nmaps = 0;
+    args[n++] = self_path;
+    if (verbose) args[n++] = "--verbose";
+    args[n++] = "--audio-backend";
+    args[n++] = (char *)hl_audio_backend_name();
+    if (hl_watchdog_timeout_sec > 0) {
+        snprintf(timeout_str, sizeof(timeout_str), "%d", hl_watchdog_timeout_sec);
+        args[n++] = "--timeout"; args[n++] = timeout_str;
+    }
+    if (hl_umask_dir) {
+        snprintf(dir_str, sizeof(dir_str), "%03o", hl_umask_dir);
+        args[n++] = "--umask-dir"; args[n++] = dir_str;
+    }
+    if (hl_umask_file) {
+        snprintf(file_str, sizeof(file_str), "%03o", hl_umask_file);
+        args[n++] = "--umask-file"; args[n++] = file_str;
+    }
+    if (hl_id_user_set()) {
+        snprintf(user_str, sizeof(user_str), "%u:%u",
+                 hl_id_guest_uid(), hl_id_guest_gid());
+        args[n++] = "--user"; args[n++] = user_str;
+    }
+    for (int kind = 0; kind < 2; kind++) {
+        int count = kind ? hl_id_gid_map_count() : hl_id_uid_map_count();
+        for (int i = 0; i < count; i++) {
+            hl_id_map_t m;
+            int rc = kind ? hl_id_gid_map_get(i, &m) : hl_id_uid_map_get(i, &m);
+            if (rc < 0) continue;
+            if (nmaps >= 64 || n + 2 >= 138) return E2BIG;
+            snprintf(maps[nmaps], sizeof(maps[nmaps]), "%u:%u:%u:%u",
+                     m.host_start, m.guest_start, m.host_count, m.guest_count);
+            args[n++] = kind ? "--map-gid" : "--map-uid";
+            args[n++] = maps[nmaps++];
+        }
+    }
+    args[n++] = "--fork-pool"; args[n++] = pool_str;
+    if (worker) {
+        args[n++] = "--fork-pool-worker";
+        args[n++] = registry_str; args[n++] = ipa_str;
+    }
+    args[n++] = "--fork-child"; args[n++] = fd_str; args[n] = NULL;
+
+    posix_spawnattr_t attr;
+    posix_spawn_file_actions_t actions;
+    int rc = posix_spawnattr_init(&attr);
+    if (rc) return rc;
+    rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    if (rc) { posix_spawnattr_destroy(&attr); return rc; }
+    rc = posix_spawn_file_actions_init(&actions);
+    if (rc) { posix_spawnattr_destroy(&attr); return rc; }
+    if (worker) {
+        for (int i = 0; i < 3 && !rc; i++)
+            rc = posix_spawn_file_actions_addopen(&actions, i, "/dev/null",
+                                                  i ? O_WRONLY : O_RDONLY, 0);
+        if (!rc) rc = posix_spawn_file_actions_addinherit_np(&actions,
+                                                             proc_registry_fd());
+    } else {
+        for (int i = 0; i < 3 && !rc; i++)
+            rc = posix_spawn_file_actions_addinherit_np(&actions, i);
+    }
+    if (!rc) rc = posix_spawn_file_actions_addinherit_np(&actions, ipc_fd);
+    extern char **environ;
+    if (!rc) rc = posix_spawn(pid, self_path, &actions, &attr, args, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
+    return rc;
+}
+
+int fork_pool_worker(int ipc_fd, int registry_fd, uint32_t ipa_bits) {
+    if (!hl_fork_pool_size || !ipa_bits || ipc_fd < 3 || registry_fd < 3 ||
+        proc_registry_attach(registry_fd) < 0) return -1;
+    int slot = proc_pool_claim(hl_fork_pool_size);
+    if (slot < 0) {
+        char reply = slot == -2 ? 'F' : 'E';
+        ipc_write_all(ipc_fd, &reply, 1);
+        return -1;
+    }
+    char reply = 'E';
+    if (guest_precreate_vm(ipa_bits) < 0 ||
+        hv_vcpu_create(&pool_vcpu, &pool_vexit, NULL) != HV_SUCCESS)
+        goto failed;
+    pool_vcpu_ready = 1;
+    reply = 'R';
+    if (ipc_write_all(ipc_fd, &reply, 1) < 0) goto failed;
+    char activate;
+    if (ipc_read_all(ipc_fd, &activate, 1) < 0 || activate != 'A')
+        goto failed;
+    if (proc_pool_release(slot) < 0) return -1;
+    int fds[3], count = 0;
+    if (recv_fds(ipc_fd, fds, 3, &count) < 0 || count != 3) return -1;
+    for (int i = 0; i < 3; i++) {
+        if (dup2(fds[i], i) < 0) return -1;
+        close(fds[i]);
+    }
+    return 0;
+failed:
+    if (reply == 'E') ipc_write_all(ipc_fd, &reply, 1);
+    proc_pool_release(slot);
+    return -1;
+}
+
+typedef struct { pid_t pid; int fd; } pool_entry_t;
+static pool_entry_t pool_entries[HL_FORK_POOL_MAX];
+static int pool_count;
+static uint32_t pool_ipa;
+static int pool_verbose;
+static int pool_started;
+static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pool_cond = PTHREAD_COND_INITIALIZER;
+
+static void *fork_pool_refill(void *unused) {
+    (void)unused;
+    for (;;) {
+        pthread_mutex_lock(&pool_lock);
+        for (int i = 0; i < pool_count;) {
+            int status;
+            pid_t r = waitpid(pool_entries[i].pid, &status, WNOHANG);
+            if (r == pool_entries[i].pid || (r < 0 && errno == ECHILD)) {
+                close(pool_entries[i].fd);
+                pool_entries[i] = pool_entries[--pool_count];
+            } else {
+                if (r < 0 && errno != EINTR)
+                    fprintf(stderr, "hl: fork pool wait failed: %s\n",
+                            strerror(errno));
+                i++;
+            }
+        }
+        int local_limit = (hl_fork_pool_size + 1) / 2;
+        int room = pool_count < local_limit;
+        pthread_mutex_unlock(&pool_lock);
+        int capacity = room ? proc_pool_has_capacity(hl_fork_pool_size) : 0;
+        if (capacity < 0) {
+            fprintf(stderr, "hl: fork pool accounting failed: %s\n", strerror(errno));
+            capacity = 0;
+        }
+        if (capacity) {
+            int sockets[2];
+            pid_t pid;
+            int rc = socketpair(AF_UNIX, SOCK_STREAM, 0, sockets);
+            if (rc == 0) {
+                rc = spawn_fork_child(sockets[1], pool_verbose, 1, pool_ipa, &pid);
+                close(sockets[1]);
+                if (!rc) {
+                    char reply;
+                    int got = ipc_read_all(sockets[0], &reply, 1);
+                    if (!got && reply == 'R') {
+                        pthread_mutex_lock(&pool_lock);
+                        pool_entries[pool_count++] = (pool_entry_t){pid, sockets[0]};
+                        pthread_mutex_unlock(&pool_lock);
+                        if (hl_trace_on(HL_TRACE_FORK))
+                            hl_trace(HL_TRACE_FORK, "pool ready host=%d", pid);
+                        continue;
+                    }
+                    if (got || reply != 'F')
+                        fprintf(stderr, "hl: fork pool worker initialization failed\n");
+                    close(sockets[0]);
+                    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+                } else {
+                    fprintf(stderr, "hl: fork pool spawn failed: %s\n", strerror(rc));
+                    close(sockets[0]);
+                }
+            } else {
+                fprintf(stderr, "hl: fork pool socketpair failed: %s\n", strerror(errno));
+            }
+        }
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec++;
+        pthread_mutex_lock(&pool_lock);
+        pthread_cond_timedwait(&pool_cond, &pool_lock, &until);
+        pthread_mutex_unlock(&pool_lock);
+    }
+}
+
+void fork_pool_start(uint32_t ipa_bits, int verbose) {
+    if (!hl_fork_pool_size) return;
+    pthread_mutex_lock(&pool_lock);
+    if (pool_started) {
+        pthread_mutex_unlock(&pool_lock);
+        return;
+    }
+    pool_started = 1;
+    pool_ipa = ipa_bits;
+    pool_verbose = verbose;
+    pthread_t thread;
+    int rc = pthread_create(&thread, NULL, fork_pool_refill, NULL);
+    if (rc) {
+        fprintf(stderr, "hl: fork pool thread failed: %s\n", strerror(rc));
+        pthread_mutex_unlock(&pool_lock);
+        return;
+    }
+    pthread_detach(thread);
+    pthread_mutex_unlock(&pool_lock);
+}
+
+static int fork_pool_take(pid_t *pid, int *fd) {
+    pthread_mutex_lock(&pool_lock);
+    while (pool_count) {
+        pool_entry_t *last = &pool_entries[pool_count - 1];
+        int status;
+        pid_t r = waitpid(last->pid, &status, WNOHANG);
+        if (r == 0) break;
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && errno != ECHILD) {
+            fprintf(stderr, "hl: fork pool wait failed: %s\n", strerror(errno));
+            pthread_mutex_unlock(&pool_lock);
+            return 0;
+        }
+        close(last->fd);
+        pool_count--;
+    }
+    if (!pool_count) {
+        pthread_cond_signal(&pool_cond);
+        pthread_mutex_unlock(&pool_lock);
+        return 0;
+    }
+    pool_entry_t entry = pool_entries[--pool_count];
+    pthread_cond_signal(&pool_cond);
+    pthread_mutex_unlock(&pool_lock);
+    char activate = 'A';
+    int stdio_fds[] = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO};
+    if (ipc_write_all(entry.fd, &activate, 1) < 0 ||
+        send_fds(entry.fd, stdio_fds, 3) < 0) {
+        fprintf(stderr, "hl: fork pool activation failed: %s\n", strerror(errno));
+        close(entry.fd);
+        while (waitpid(entry.pid, NULL, 0) < 0 && errno == EINTR) {}
+        return 0;
+    }
+    *pid = entry.pid;
+    *fd = entry.fd;
+    if (hl_trace_on(HL_TRACE_FORK))
+        hl_trace(HL_TRACE_FORK, "pool take host=%d", entry.pid);
+    return 1;
+}
+
 /* ---------- fork_child_main ---------- */
 
 int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
@@ -325,6 +611,14 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
         fprintf(stderr, "hl: fork-child: pid=%lld ppid=%lld\n",
                 (long long)hdr.child_pid, (long long)hdr.parent_pid);
 
+    int registry_fd = -1, registry_count = 0;
+    if (recv_fds(ipc_fd, &registry_fd, 1, &registry_count) < 0 ||
+        registry_count != 1 || proc_registry_attach(registry_fd) < 0) {
+        fprintf(stderr, "hl: fork-child: failed to attach process registry\n");
+        if (registry_fd >= 0) close(registry_fd);
+        return 1;
+    }
+
     /* Set process identity via accessor (static state lives in syscall_proc.c) */
     proc_set_identity(hdr.child_pid, hdr.parent_pid);
 
@@ -332,9 +626,7 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
     guest_t g;
 
     if (hdr.has_shm) {
-        /* COW fork: receive shm fd via SCM_RIGHTS, then map MAP_PRIVATE.
-         * This gives us an instant copy-on-write snapshot of the parent's
-         * entire guest memory — no region enumeration or byte copying. */
+        /* Receive either a cloned fork backing or shared vfork backing. */
         int shm_fd = -1;
         int shm_count = 0;
         if (recv_fds(ipc_fd, &shm_fd, 1, &shm_count) < 0 || shm_count != 1) {
@@ -342,13 +634,15 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
             close(ipc_fd);
             return 1;
         }
-        if (guest_init_from_shm(&g, shm_fd, hdr.guest_size, hdr.ipa_bits) < 0) {
+        if (guest_init_from_shm(&g, shm_fd, hdr.guest_size, hdr.ipa_bits,
+                                1) < 0) {
             fprintf(stderr, "hl: fork-child: guest_init_from_shm failed\n");
             close(ipc_fd);
             return 1;
         }
         if (verbose)
-            fprintf(stderr, "hl: fork-child: COW fork via shm fd\n");
+            fprintf(stderr, "hl: fork-child: file-backed %s\n",
+                    hdr.has_shm == 2 ? "vfork" : "fork");
     } else {
         /* Legacy path: allocate fresh guest memory and receive regions */
         if (guest_init(&g, hdr.guest_size, hdr.ipa_bits, (int)hdr.is_rosetta) < 0) {
@@ -554,7 +848,14 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
                         if (dir_fd >= 0) {
                             DIR *dir = fdopendir(dir_fd);
                             if (dir) {
-                                fd_table[gfd].dir = dir;
+                                hl_dir_stream_t *state = hl_dir_stream_new(dir);
+                                if (state)
+                                    fd_table[gfd].dir = state;
+                                else {
+                                    closedir(dir);
+                                    fprintf(stderr, "hl: fork-child: directory allocation failed\n");
+                                    return -1;
+                                }
                             } else {
                                 close(dir_fd);
                                 fprintf(stderr, "hl: fork-child: fdopendir "
@@ -650,7 +951,27 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
     }
 
     /* VFS config reconstruction */
-    {
+    if (hdr.vfork) {
+        hl_vfs_t *vfs_snap = calloc(1, sizeof(*vfs_snap));
+        if (!vfs_snap) { guest_destroy(&g); return 1; }
+        int32_t nmounts;
+        size_t tail = sizeof(*vfs_snap) - offsetof(hl_vfs_t, cwd);
+        void *tail_data = (char *)vfs_snap + offsetof(hl_vfs_t, cwd);
+        if (ipc_read_all(ipc_fd, &vfs_snap->mode, sizeof(vfs_snap->mode)) < 0 ||
+            ipc_read_all(ipc_fd, &nmounts, sizeof(nmounts)) < 0 ||
+            nmounts < 0 || nmounts > HL_VFS_MAX_MOUNTS ||
+            ipc_read_all(ipc_fd, vfs_snap->mounts,
+                         (size_t)nmounts * sizeof(vfs_snap->mounts[0])) < 0 ||
+            ipc_read_all(ipc_fd, tail_data, tail) < 0) {
+            fprintf(stderr, "hl: fork-child: invalid compact VFS config\n");
+            free(vfs_snap);
+            guest_destroy(&g);
+            return 1;
+        }
+        vfs_snap->nmounts = nmounts;
+        hl_vfs_fork_import_compact(vfs_snap);
+        free(vfs_snap);
+    } else {
         hl_vfs_t vfs_snap;
         if (ipc_read_all(ipc_fd, &vfs_snap, sizeof(vfs_snap)) < 0) {
             fprintf(stderr, "hl: fork-child: failed to read VFS config\n");
@@ -875,6 +1196,74 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
          * process since proc_set_shim stores a pointer, not a copy. */
     }
 
+    /* Step 6e: Read flock(2) sidecar state (IPC v8): the parent's
+     * degraded-mode decision, then one record per guest fd slot that
+     * owns a sidecar description (the fd table, step 5, is already
+     * restored), then — when there are records — the sidecar fd
+     * references themselves, in one SCM_RIGHTS batch.  SCM_RIGHTS
+     * shares the parent's open file descriptions, so the child
+     * inherits the parent's flock(2) locks as Linux fork() does (one
+     * lock entity, COW fd tables); hl_flock_fork_import() adopts
+     * them into the slots, no lock is re-taken. */
+    {
+        int native = 0;
+        uint32_t nflock = 0;
+        hl_flock_export_t *recs = NULL;
+        int *sc_fds = NULL;
+        int received = 0;
+
+        if (ipc_read_all(ipc_fd, &native, sizeof(native)) < 0 ||
+            ipc_read_all(ipc_fd, &nflock, sizeof(nflock)) < 0 ||
+            nflock > FD_TABLE_SIZE) {
+            fprintf(stderr, "hl: fork-child: bad flock state "
+                    "(native %d, nflock %u)\n", native, nflock);
+            goto err_flock_child;
+        }
+        if (nflock > 0) {
+            recs = calloc(nflock, sizeof(hl_flock_export_t));
+            sc_fds = calloc(nflock, sizeof(int));
+            if (!recs || !sc_fds) {
+                fprintf(stderr,
+                        "hl: fork-child: flock state alloc failed\n");
+                goto err_flock_child;
+            }
+            for (uint32_t fi = 0; fi < nflock; fi++) {
+                if (ipc_read_all(ipc_fd, &recs[fi],
+                                 sizeof(hl_flock_export_t)) < 0) {
+                    fprintf(stderr,
+                            "hl: fork-child: flock record read failed\n");
+                    goto err_flock_child;
+                }
+            }
+            /* One recv: the parent sends the sidecar dups in a single
+             * SCM_RIGHTS batch (see the parent side below). */
+            if (recv_fds(ipc_fd, sc_fds, (int)nflock, &received) < 0 ||
+                received != (int)nflock) {
+                fprintf(stderr, "hl: fork-child: flock fd transfer "
+                        "failed (received %d, expected %u)\n",
+                        received, nflock);
+                for (int fi = 0; fi < received; fi++)
+                    close(sc_fds[fi]);
+                received = 0;
+                goto err_flock_child;
+            }
+        }
+        hl_flock_fork_native_mode(native);
+        hl_flock_fork_import(recs, sc_fds, (int)nflock);
+        free(recs);
+        free(sc_fds);
+        goto done_flock_child;
+    err_flock_child:
+        for (int fi = 0; fi < received; fi++)
+            close(sc_fds[fi]);
+        free(recs);
+        free(sc_fds);
+        guest_destroy(&g);
+        return 1;
+    done_flock_child:
+        ;
+    }
+
     /* Step 7: Read sentinel */
     uint32_t sentinel;
     if (ipc_read_all(ipc_fd, &sentinel, sizeof(sentinel)) < 0 ||
@@ -884,13 +1273,21 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
         return 1;
     }
 
-    /* Close IPC socket */
-    close(ipc_fd);
+    if (hdr.vfork) {
+        vfork_notify_fd = ipc_fd;
+        vfork_shared = hdr.has_shm == 2;
+    }
+    else close(ipc_fd);
 
     /* Step 8: Create vCPU and set up registers */
     hv_vcpu_t vcpu;
     hv_vcpu_exit_t *vexit;
-    HV_CHECK(hv_vcpu_create(&vcpu, &vexit, NULL));
+    if (pool_vcpu_ready) {
+        vcpu = pool_vcpu;
+        vexit = pool_vexit;
+    } else {
+        HV_CHECK(hv_vcpu_create(&vcpu, &vexit, NULL));
+    }
     g.vcpu = vcpu;
     g.exit = vexit;
     g.vcpu_valid = 1;
@@ -940,7 +1337,10 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
     HV_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_PC, regs.elr_el1));
     HV_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_CPSR, 0)); /* EL0t */
 
-    proc_init();
+    if (proc_init() < 0) {
+        perror("hl: fork-child: process registry");
+        return 1;
+    }
     /* Restore identity after proc_init (which resets pid/ppid to 1/0) */
     proc_set_identity(hdr.child_pid, hdr.parent_pid);
     /* proc_set_shim was called above from IPC data (step 6d) */
@@ -956,17 +1356,11 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
      * altstack are properly restored to the thread entry. */
     signal_set_state(&sig);
 
-    /* The [vvar] time page is written only by the vDSO publisher thread,
-     * which does not exist in a fork child (threads are not inherited). The
-     * COW child maps the backing file MAP_PRIVATE, so it never sees the
-     * parent's updates either — its clock_gettime()/gettimeofday() would be
-     * frozen at the fork instant forever, and the guest takes the vDSO fast
-     * path because the inherited page still carries a valid version stamp.
-     * Re-establish the page and restart the publisher here. vdso_build()
-     * also covers the legacy IPC copy path, which never transferred the
-     * [vdso]/[vvar] pages at all. */
-    vdso_build(&g);
-    vdso_publisher_start(&g);
+    /* A vfork child shares the parent's vvar until exec or exit. */
+    if (hdr.has_shm != 2) {
+        vdso_build(&g);
+        vdso_publisher_start(&g);
+    }
 
     if (verbose)
         fprintf(stderr, "hl: fork-child: entering vCPU loop\n");
@@ -1018,6 +1412,7 @@ static int64_t sys_clone_thread(hv_vcpu_t parent_vcpu, guest_t *g,
                                 uint64_t ctid_gva, int verbose) {
     /* Allocate guest TID */
     int64_t child_tid = proc_alloc_pid();
+    if (child_tid < 0) return -LINUX_EAGAIN;
 
     /* Allocate thread table slot */
     thread_entry_t *t = thread_alloc(child_tid);
@@ -1289,6 +1684,9 @@ static int64_t sys_clone_vm(hv_vcpu_t parent_vcpu, guest_t *g,
                              uint64_t ctid_gva, int verbose) {
     /* Allocate guest TID */
     int64_t child_tid = proc_alloc_pid();
+    if (child_tid < 0) return -LINUX_EAGAIN;
+    int64_t pgid = proc_getpgid(0);
+    if (pgid < 0) return pgid;
 
     /* Allocate thread table slot */
     thread_entry_t *t = thread_alloc(child_tid);
@@ -1300,6 +1698,7 @@ static int64_t sys_clone_vm(hv_vcpu_t parent_vcpu, guest_t *g,
     /* Mark as VM-clone child (waitable via wait4, not CLONE_THREAD) */
     t->is_vm_clone = 1;
     t->parent_tid  = current_thread ? current_thread->guest_tid : 0;
+    t->wait_pgid   = pgid;
     t->exit_signal = (int)(flags & 0xFF);  /* Low byte = exit signal */
     if (t->exit_signal == 0)
         t->exit_signal = LINUX_SIGCHLD;
@@ -1533,125 +1932,66 @@ static void *vm_clone_thread_run(void *arg) {
  * a decode thread from a worker. Large arrays are heap-allocated below. */
 __attribute__((noinline))
 static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+                              uint64_t child_stack, uint64_t child_sp_el1,
                               int verbose) {
     /* We only support fork-like clone (SIGCHLD) and posix_spawn-like
      * clone (CLONE_VM|CLONE_VFORK|SIGCHLD) */
     int is_vfork = (flags & LINUX_CLONE_VFORK) != 0;
+    int shared_vfork = is_vfork && (flags & LINUX_CLONE_VM);
+    if (is_vfork && (flags & ~(LINUX_CLONE_VM | LINUX_CLONE_VFORK | 0xffULL)))
+        return -LINUX_EINVAL;
+    if (is_vfork && vfork_notify_fd >= 0)
+        return -LINUX_ENOSYS;
+    if (shared_vfork && (g->shm_fd < 0 || g->is_rosetta))
+        return -LINUX_ENOSYS;
+
+    fork_pool_start(g->ipa_bits, verbose);
 
     if (verbose)
         fprintf(stderr, "hl: clone(flags=0x%llx, vfork=%d)\n",
                 (unsigned long long)flags, is_vfork);
 
-    /* Step 1: Create socketpair for IPC */
-    int sock_fds[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sock_fds) < 0) {
-        fprintf(stderr, "hl: clone: socketpair failed: %s\n", strerror(errno));
-        return -LINUX_ENOMEM;
-    }
-
-    /* Step 2: Find our own executable path */
-    char self_path[LINUX_PATH_MAX];
-    uint32_t path_len = sizeof(self_path);
-    if (_NSGetExecutablePath(self_path, &path_len) != 0) {
-        fprintf(stderr, "hl: clone: _NSGetExecutablePath failed\n");
-        close(sock_fds[0]);
-        close(sock_fds[1]);
-        return -LINUX_ENOMEM;
-    }
-
-    /* Step 3: Spawn child hl process */
-    char fd_str[32];
-    snprintf(fd_str, sizeof(fd_str), "%d", sock_fds[1]);
-
-    /* Build child argv: [hl_path, [--verbose,] --fork-child, fd, NULL] */
-    char *child_argv[12];
-    int ci = 0;
-    child_argv[ci++] = self_path;
-    if (verbose) child_argv[ci++] = "--verbose";
-    /* The backend is process-local state, not part of the IPC header, and
-     * fork_child_main() returns before hl.c applies profile defaults — so a
-     * child of `hl --audio-backend null` used to fall back to the compiled
-     * default and open a real Core Audio queue. Pass it through. */
-    child_argv[ci++] = "--audio-backend";
-    child_argv[ci++] = (char *)hl_audio_backend_name();
-    /* Inherit the parent's opt-in watchdog. Absent → child defaults to off. */
-    char timeout_str[16];
-    if (hl_watchdog_timeout_sec > 0) {
-        snprintf(timeout_str, sizeof(timeout_str), "%d", hl_watchdog_timeout_sec);
-        child_argv[ci++] = "--timeout";
-        child_argv[ci++] = timeout_str;
-    }
-    child_argv[ci++] = "--fork-child";
-    child_argv[ci++] = fd_str;
-    child_argv[ci] = NULL;
-
-    /* Set up spawn attributes — close all inherited FDs by default.
-     * POSIX_SPAWN_CLOEXEC_DEFAULT (macOS extension) marks all FDs as
-     * close-on-exec in the child. Without this, ALL parent host FDs
-     * (pipes, sockets, etc.) leak into the child hl process, wasting
-     * file descriptors and potentially preventing pipe EOF detection. */
-    posix_spawnattr_t spawn_attr;
-    posix_spawnattr_init(&spawn_attr);
-    posix_spawnattr_setflags(&spawn_attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
-
-    /* Set up file actions — explicitly inherit only needed FDs.
-     * With CLOEXEC_DEFAULT, everything is closed unless we opt in. */
-    posix_spawn_file_actions_t file_actions;
-    posix_spawn_file_actions_init(&file_actions);
-    posix_spawn_file_actions_addinherit_np(&file_actions, STDIN_FILENO);
-    posix_spawn_file_actions_addinherit_np(&file_actions, STDOUT_FILENO);
-    posix_spawn_file_actions_addinherit_np(&file_actions, STDERR_FILENO);
-    posix_spawn_file_actions_addinherit_np(&file_actions, sock_fds[1]);
-
-    extern char **environ;
     pid_t child_host_pid;
-    int spawn_ret = posix_spawn(&child_host_pid, self_path, &file_actions,
-                                 &spawn_attr, child_argv, environ);
-    posix_spawn_file_actions_destroy(&file_actions);
-    posix_spawnattr_destroy(&spawn_attr);
-
-    if (spawn_ret != 0) {
-        fprintf(stderr, "hl: clone: posix_spawn failed: %s\n",
-                strerror(spawn_ret));
-        close(sock_fds[0]);
+    int ipc_sock;
+    if (!fork_pool_take(&child_host_pid, &ipc_sock)) {
+        int sock_fds[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sock_fds) < 0) {
+            fprintf(stderr, "hl: clone: socketpair failed: %s\n", strerror(errno));
+            return -LINUX_ENOMEM;
+        }
+        int spawn_ret = spawn_fork_child(sock_fds[1], verbose, 0, 0,
+                                         &child_host_pid);
         close(sock_fds[1]);
-        return -LINUX_ENOMEM;
+        if (spawn_ret) {
+            fprintf(stderr, "hl: clone: posix_spawn failed: %s\n",
+                    strerror(spawn_ret));
+            close(sock_fds[0]);
+            return -LINUX_ENOMEM;
+        }
+        ipc_sock = sock_fds[0];
     }
-
-    /* Close child's end of socketpair in parent */
-    close(sock_fds[1]);
-    int ipc_sock = sock_fds[0];
 
     /* Step 4: Assign guest PID to child */
     int64_t child_guest_pid = proc_alloc_pid();
+    if (child_guest_pid < 0 ||
+        proc_registry_add(child_guest_pid, child_host_pid, proc_get_elf_path()) < 0) {
+        fprintf(stderr, "hl: clone: process registry allocation failed\n");
+        close(ipc_sock);
+        kill(child_host_pid, SIGKILL);
+        waitpid(child_host_pid, NULL, 0);
+        return -LINUX_EAGAIN;
+    }
 
     /* Step 5: Serialize state to child */
 
-    /* Determine if we can use the COW (shm) fast path.
-     * If shm_fd >= 0, we freeze a snapshot via MAP_PRIVATE and send the
-     * shm fd to the child. Otherwise fall back to region-by-region copy. */
-    /* Use COW fork when the guest has file-backed shared memory.
-     * Disabled for rosetta (x86_64) mode: rosetta's JIT runtime maintains
-     * process-local state (TLS, code caches, slab allocators) that can't
-     * survive a snapshot — the child's rosetta would resume with the parent's
-     * stale JIT state, causing corrupted translations. The legacy IPC path
-     * copies only semantic memory regions, allowing rosetta to reinitialize
-     * its JIT cleanly in the child. */
-    int use_shm = (g->shm_fd >= 0) && !g->is_rosetta;
-
-    /* Note: we do NOT remap the parent to MAP_PRIVATE here. The parent
-     * stays on MAP_SHARED — its vCPU continues writing to the shared file.
-     * The child maps MAP_PRIVATE, getting a COW snapshot.
-     *
-     * This is safe because: the IPC is synchronous — the child maps
-     * MAP_PRIVATE before the parent's vCPU resumes. After that, the
-     * child's COW pages are frozen (child writes are private, parent
-     * writes to MAP_SHARED don't affect COW'd child pages).
-     *
-     * We previously tried remapping the parent to MAP_PRIVATE here, but
-     * that breaks HVF: hv_vm_map caches the host VA→PA mapping, and
-     * MAP_FIXED remap invalidates it. The parent's vCPU then reads stale
-     * memory, causing corrupted syscall data (EFAULT on writev). */
+    /* Normal forks use a COW file clone; vfork shares the parent's backing. */
+    int snapshot_fd = -1;
+    if (!is_vfork && g->shm_fd >= 0 && !g->is_rosetta) {
+        snapshot_fd = fork_clone_backing(g->shm_fd);
+        if (snapshot_fd < 0 && verbose)
+            fprintf(stderr, "hl: clone: backing clone unavailable, copying regions\n");
+    }
+    int use_shm = shared_vfork ? 2 : snapshot_fd >= 0 ? 1 : 0;
 
     /* Header */
     ipc_header_t hdr = {
@@ -1672,6 +2012,7 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
         .ttbr0 = g->ttbr0,
         /* Rosetta state */
         .is_rosetta = (uint32_t)g->is_rosetta,
+        .vfork = (uint32_t)is_vfork,
         .ttbr1 = g->ttbr1,
         .kbuf_gpa = g->kbuf_gpa,
         .mmap_rx_next = g->mmap_rx_next,
@@ -1682,13 +2023,24 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
     };
     if (ipc_write_all(ipc_sock, &hdr, sizeof(hdr)) < 0) {
         fprintf(stderr, "hl: clone: failed to send header\n");
+        if (snapshot_fd >= 0) close(snapshot_fd);
+        close(ipc_sock);
+        return -LINUX_ENOMEM;
+    }
+    int registry_fd = proc_registry_fd();
+    if (send_fds(ipc_sock, &registry_fd, 1) < 0) {
+        fprintf(stderr, "hl: clone: failed to send process registry\n");
+        if (snapshot_fd >= 0) close(snapshot_fd);
         close(ipc_sock);
         return -LINUX_ENOMEM;
     }
 
-    /* COW path: send shm fd to child via SCM_RIGHTS */
+    /* Send the snapshot or shared backing via SCM_RIGHTS. */
     if (use_shm) {
-        if (send_fds(ipc_sock, &g->shm_fd, 1) < 0) {
+        int backing_fd = shared_vfork ? g->shm_fd : snapshot_fd;
+        int sent = send_fds(ipc_sock, &backing_fd, 1);
+        if (snapshot_fd >= 0) close(snapshot_fd);
+        if (sent < 0) {
             fprintf(stderr, "hl: clone: failed to send shm fd\n");
             close(ipc_sock);
             return -LINUX_ENOMEM;
@@ -1698,7 +2050,8 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
     /* Registers -- capture current vCPU state */
     ipc_registers_t regs = {0};
     regs.elr_el1   = vcpu_get_sysreg(vcpu, HV_SYS_REG_ELR_EL1);
-    regs.sp_el0    = vcpu_get_sysreg(vcpu, HV_SYS_REG_SP_EL0);
+    regs.sp_el0    = child_stack ? child_stack :
+                     vcpu_get_sysreg(vcpu, HV_SYS_REG_SP_EL0);
     regs.spsr_el1  = vcpu_get_sysreg(vcpu, HV_SYS_REG_SPSR_EL1);
     regs.vbar_el1  = vcpu_get_sysreg(vcpu, HV_SYS_REG_VBAR_EL1);
     regs.ttbr0_el1 = vcpu_get_sysreg(vcpu, HV_SYS_REG_TTBR0_EL1);
@@ -1707,7 +2060,8 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
     regs.mair_el1  = vcpu_get_sysreg(vcpu, HV_SYS_REG_MAIR_EL1);
     regs.cpacr_el1 = vcpu_get_sysreg(vcpu, HV_SYS_REG_CPACR_EL1);
     regs.tpidr_el0 = vcpu_get_sysreg(vcpu, HV_SYS_REG_TPIDR_EL0);
-    regs.sp_el1    = vcpu_get_sysreg(vcpu, HV_SYS_REG_SP_EL1);
+    regs.sp_el1    = child_sp_el1 ? child_sp_el1 :
+                     vcpu_get_sysreg(vcpu, HV_SYS_REG_SP_EL1);
     regs.ttbr1_el1 = vcpu_get_sysreg(vcpu, HV_SYS_REG_TTBR1_EL1);
     for (int i = 0; i < 31; i++)
         regs.x[i] = vcpu_get_gpr(vcpu, (unsigned)i);
@@ -1732,12 +2086,17 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
          * of the allocator state (brk_current, mmap_next, etc.). Release
          * before data send to avoid blocking other threads for too long.
          * Lock order: mmap_lock(1) — acquired before fd_lock(3) below. */
-        #define MAX_USED_REGIONS 16
+        #define MAX_USED_REGIONS (GUEST_MAX_REGIONS + 9)
         used_region_t used[MAX_USED_REGIONS];
         unsigned int shim_sz = proc_get_shim_size();
         pthread_mutex_lock(&mmap_lock);
         int nregions = guest_get_used_regions(g, shim_sz, used, MAX_USED_REGIONS);
         pthread_mutex_unlock(&mmap_lock);
+        if (nregions < 0) {
+            fprintf(stderr, "hl: clone: too many memory regions\n");
+            close(ipc_sock);
+            return -LINUX_ENOMEM;
+        }
         uint32_t num_regions = (uint32_t)nregions;
         if (ipc_write_all(ipc_sock, &num_regions, sizeof(num_regions)) < 0) {
             close(ipc_sock);
@@ -2027,8 +2386,30 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
             close(ipc_sock);
             return -LINUX_ENOMEM;
         }
-        hl_vfs_fork_export(vfs_snap);
-        int werr = ipc_write_all(ipc_sock, vfs_snap, sizeof(*vfs_snap));
+        int werr;
+        if (is_vfork) {
+            if (hl_vfs_fork_export_compact(vfs_snap) < 0) {
+                fprintf(stderr, "hl: clone: invalid VFS mount count\n");
+                free(vfs_snap);
+                close(ipc_sock);
+                return -LINUX_EINVAL;
+            }
+            int32_t nmounts = vfs_snap->nmounts;
+            size_t mounts_size = (size_t)nmounts * sizeof(vfs_snap->mounts[0]);
+            size_t tail = sizeof(*vfs_snap) - offsetof(hl_vfs_t, cwd);
+            void *tail_data = (char *)vfs_snap + offsetof(hl_vfs_t, cwd);
+            werr = ipc_write_all(ipc_sock, &vfs_snap->mode, sizeof(vfs_snap->mode)) < 0 ||
+                   ipc_write_all(ipc_sock, &nmounts, sizeof(nmounts)) < 0 ||
+                   ipc_write_all(ipc_sock, vfs_snap->mounts, mounts_size) < 0 ||
+                   ipc_write_all(ipc_sock, tail_data, tail) < 0 ? -1 : 0;
+            if (hl_trace_on(HL_TRACE_FORK))
+                hl_trace(HL_TRACE_FORK, "vfork VFS bytes=%zu (full=%zu)",
+                         sizeof(vfs_snap->mode) + sizeof(nmounts) + mounts_size + tail,
+                         sizeof(*vfs_snap));
+        } else {
+            hl_vfs_fork_export(vfs_snap);
+            werr = ipc_write_all(ipc_sock, vfs_snap, sizeof(*vfs_snap));
+        }
         free(vfs_snap);
         if (werr < 0) {
             close(ipc_sock);
@@ -2161,6 +2542,86 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
         }
     }
 
+    /* IPC v8: flock(2) sidecar state (see flock_ns.h): the
+     * degraded-mode decision, one record per guest fd slot that owns
+     * a sidecar description (at most FD_TABLE_SIZE), and — when
+     * there are records — the sidecar fd references themselves, in
+     * one SCM_RIGHTS batch.  SCM_RIGHTS shares the parent's open
+     * file descriptions with the child (Linux fork() semantics: one
+     * lock entity, COW fd tables); the parent keeps its own fds. */
+    {
+        hl_flock_export_t *flock_buf =
+            calloc(FD_TABLE_SIZE, sizeof(hl_flock_export_t));
+        int *flock_fds = calloc(FD_TABLE_SIZE, sizeof(int));
+        int *flock_dups = calloc(FD_TABLE_SIZE, sizeof(int));
+        int native = 0;
+        uint32_t nflock_u32;
+        int nflock = 0;
+
+        if (!flock_buf || !flock_fds || !flock_dups)
+            goto err_flock;
+        /* Snapshot and dup in one critical section: once fd_lock
+         * drops, a concurrent close can retire a sidecar and recycle
+         * its number — the dups hold the open file descriptions
+         * alive until the send completes. */
+        pthread_mutex_lock(&fd_lock);
+        nflock = hl_flock_fork_export(flock_buf, flock_fds, &native,
+                                      FD_TABLE_SIZE);
+        if (nflock > 0) {
+            for (int fi = 0; fi < nflock; fi++)
+                flock_dups[fi] = dup(flock_fds[fi]);
+            for (int fi = 0; fi < nflock; fi++) {
+                if (flock_dups[fi] < 0) {
+                    /* Host fd exhaustion: no flock state crosses
+                     * this fork (best effort — the same policy the
+                     * guest fd table above applies to its dups). */
+                    for (int fj = 0; fj < fi; fj++)
+                        close(flock_dups[fj]);
+                    free(flock_dups);
+                    flock_dups = NULL;
+                    nflock = 0;
+                    break;
+                }
+            }
+        }
+        pthread_mutex_unlock(&fd_lock);
+        nflock_u32 = (uint32_t)nflock;
+        if (ipc_write_all(ipc_sock, &native, sizeof(native)) < 0 ||
+            ipc_write_all(ipc_sock, &nflock_u32, sizeof(nflock_u32)) < 0)
+            goto err_flock;
+        for (int fi = 0; fi < nflock; fi++) {
+            if (ipc_write_all(ipc_sock, &flock_buf[fi],
+                              sizeof(hl_flock_export_t)) < 0)
+                goto err_flock;
+        }
+        if (nflock > 0 &&
+            send_fds(ipc_sock, flock_dups, nflock) < 0) {
+            fprintf(stderr, "hl: clone: failed to send flock sidecar "
+                    "fds via SCM_RIGHTS\n");
+            goto err_flock;
+        }
+        if (flock_dups) {
+            for (int fi = 0; fi < nflock; fi++)
+                close(flock_dups[fi]);
+        }
+        free(flock_buf);
+        free(flock_fds);
+        free(flock_dups);
+        goto done_flock;
+    err_flock:
+        if (flock_dups) {
+            for (int fi = 0; fi < nflock; fi++)
+                close(flock_dups[fi]);
+        }
+        free(flock_buf);
+        free(flock_fds);
+        free(flock_dups);
+        close(ipc_sock);
+        return -LINUX_ENOMEM;
+    done_flock:
+        ;
+    }
+
     /* Sentinel */
     uint32_t sentinel = IPC_MAGIC_SENTINEL;
     if (ipc_write_all(ipc_sock, &sentinel, sizeof(sentinel)) < 0) {
@@ -2168,25 +2629,26 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
         return -LINUX_ENOMEM;
     }
 
-    close(ipc_sock);
-
-    /* After COW fork: parent stays on MAP_SHARED (no remap was done).
-     * The shm fd is kept open so subsequent forks can also use COW.
-     * The child has its own MAP_PRIVATE view of the same file. */
-
     /* Step 6: Record child in process table */
     proc_register_child(child_host_pid, child_guest_pid);
 
-    /* Step 7: For CLONE_VFORK, wait until child exits or execs.
-     * Since we can't detect exec, just wait for child to exit for now.
-     * This is correct for posix_spawn: child execs immediately. */
+    /* The child closes the socket on exit or after detaching for exec. */
     if (is_vfork) {
-        int status;
-        waitpid(child_host_pid, &status, 0);
-
-        /* Mark as exited in process table */
-        proc_mark_child_exited(child_host_pid, status);
+        char byte;
+        ssize_t n;
+        do {
+            n = read(ipc_sock, &byte, 1);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) {
+            fprintf(stderr, "hl: vfork synchronization failed: %s\n",
+                    strerror(errno));
+            kill(child_host_pid, SIGKILL);
+            int status;
+            if (waitpid(child_host_pid, &status, 0) >= 0)
+                proc_mark_child_exited(child_host_pid, status);
+        }
     }
+    close(ipc_sock);
 
     if (verbose)
         fprintf(stderr, "hl: clone: child pid=%lld (host=%d)\n",
@@ -2208,10 +2670,18 @@ int64_t sys_clone(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
     /* CLONE_VM without CLONE_THREAD: create an in-process VM-clone child.
      * Used by Rosetta's two-process JIT: the inferior shares guest memory
      * but has a separate TID and is waitable via wait4/ptrace. */
-    if ((flags & LINUX_CLONE_VM) && !(flags & LINUX_CLONE_THREAD)) {
+    if ((flags & LINUX_CLONE_VM) && !(flags & LINUX_CLONE_VFORK)) {
         return sys_clone_vm(vcpu, g, flags, child_stack,
                             ptid_gva, tls, ctid_gva, verbose);
     }
 
-    return sys_clone_fork(vcpu, g, flags, verbose);
+    uint64_t child_sp_el1 = 0;
+    if (flags & LINUX_CLONE_VFORK) {
+        child_sp_el1 = thread_alloc_sp_el1();
+        if (!child_sp_el1) return -LINUX_ENOMEM;
+    }
+    int64_t result = sys_clone_fork(vcpu, g, flags, child_stack,
+                                    child_sp_el1, verbose);
+    if (child_sp_el1) thread_free_sp_el1(child_sp_el1);
+    return result;
 }

@@ -13,7 +13,7 @@
  *   #0  Normal exit       (x0 = exit code)
  *   #2  Bad exception     (x0=ESR, x1=FAR, x2=ELR, x3=SPSR, x5=vector)
  *   #4  Set sysreg        (x0 = reg ID (0-8), x1 = value)
- *   #5  Syscall forward   (X0-X5=args, X8=syscall nr; on return X8=TLBI flag)
+ *   #5  Syscall forward   (X0-X5=args, X8=syscall nr; TPIDR_EL1=TLBI flag)
  *   #7  MRS trap          (host reads reg from ESR ISS; returns value in x0)
  *   #9  W^X toggle        (x0=FAR, x1=type: 0=exec→RX, 1=write→RW)
  *   #10 BRK from EL0      (SIGTRAP delivery / ptrace-stop; GPRs in frame)
@@ -611,17 +611,19 @@ handle_svc_0:
      *   1. Read X8 (syscall nr) and X0-X5 (args)
      *   2. Execute the syscall
      *   3. Write result to X0
-     *   4. Set X8 to non-zero if page tables were modified (TLBI needed)
+     *   4. Set TPIDR_EL1 if page tables were modified (TLBI needed)
      *   5. Resume vCPU (we continue below) */
     hvc #5
 
-    /* If the host modified page tables (X8 != 0), flush the TLB.
-     * X8 is the syscall number register — the Linux ABI marks it
-     * clobbered across SVC, so callers never expect it preserved. */
-    cbz x8, 1f
+    /* TPIDR_EL1 is private to the shim; preserve all guest registers. */
+    str x9, [sp, #-16]!
+    mrs x9, tpidr_el1
+    msr tpidr_el1, xzr
+    cbz x9, 1f
     tlbi vmalle1is
     dsb ish
 1:
+    ldr x9, [sp], #16
     /* Flush I-cache for D/I coherence after every syscall return.
      *
      * ARM64 I-cache and D-cache are not coherent: stores update the

@@ -123,7 +123,7 @@ in {
           ${skipChecks}
 
           extra_flags=""
-          [ "$name" = "test-pthread" ] && extra_flags="-lpthread"
+          [ "$name" = "test-pthread" ] || [ "$name" = "test-process-group" ] && extra_flags="-lpthread"
 
           $CC -static -O2 -o "$name" "$f" $extra_flags
         done

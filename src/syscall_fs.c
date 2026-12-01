@@ -25,6 +25,7 @@
 #include "syscall_proc.h"   /* proc_get_sysroot */
 #include "guest.h"
 #include "fd_object.h"
+#include "flock_ns.h"
 #include "syscall_stats.h"   /* syscall_stats_clear_fd */
 #include "vfs.h"
 #include "device.h"
@@ -61,8 +62,8 @@ static void translate_stat(const struct stat *mac, linux_stat_t *lin) {
     lin->st_ino     = mac->st_ino;
     lin->st_mode    = mac->st_mode;
     lin->st_nlink   = (uint32_t)mac->st_nlink;
-    lin->st_uid     = mac->st_uid;
-    lin->st_gid     = mac->st_gid;
+    lin->st_uid     = hl_id_host_to_guest_uid(mac->st_uid);
+    lin->st_gid     = hl_id_host_to_guest_gid(mac->st_gid);
     lin->st_rdev    = mac_to_linux_dev(mac->st_rdev);
     lin->st_size    = mac->st_size;
     lin->st_blksize = (int32_t)mac->st_blksize;
@@ -171,7 +172,7 @@ static int resolve_path_for_op_ex(int dirfd, const char *guest_path,
         if (rc < 0) {
             /* Dynamic linker probes absolute nix RPATHs outside binds.
              * Fall back to --sysroot /lib/basename for library loads. */
-            if (guest_path[0] == '/' && !create_mode) {
+            if (guest_path[0] == '/' && !create_mode && !hl_vfs_chrooted()) {
                 char tmp[LINUX_PATH_MAX];
                 const char *sr = resolve_sysroot_path(guest_path, tmp,
                                                       sizeof(tmp));
@@ -483,6 +484,8 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
      * closes the rename-swap TOCTOU that string+realpath checking could not
      * (H5). Set in the non-virtual mount branch below. */
     int beneath_rootfd = -1;
+    int bound_account_file = strcmp(path, "/etc/passwd") == 0 ||
+                             strcmp(path, "/etc/group") == 0;
 
     /* O_CREAT|O_EXCL never follows a final symlink on Linux: the point of
      * O_EXCL is that an existing name — symlink included — fails with
@@ -500,7 +503,8 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
             /* Absolute nix-store / loader paths often fall outside binds.
              * Fall back to --sysroot basename resolution so dynamic
              * binaries (e.g. xmms) can open libgtk-1.2.so.0 etc. */
-            if (path[0] == '/' && !create_mode) {
+            if (path[0] == '/' && !create_mode && !hl_vfs_chrooted() &&
+                !bound_account_file) {
                 const char *sr = resolve_sysroot_path(path, sysroot_buf,
                                                       sizeof(sysroot_buf));
                 if (sr != path) {
@@ -545,6 +549,9 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
         if (r.mount && (r.mount->flags & (HL_MOUNT_RO | HL_MOUNT_VIRTUAL)) &&
             (linux_flags & (LINUX_O_WRONLY | LINUX_O_RDWR | LINUX_O_CREAT)))
             return -LINUX_EROFS;
+        bound_account_file |=
+            strcmp(r.guest_abs, "/etc/passwd") == 0 ||
+            strcmp(r.guest_abs, "/etc/group") == 0;
         /* Open beneath the mount's canonical root, expressing the path
          * relative to it, so the kernel enforces containment atomically. */
         if (r.mount && r.mount->host_path[0]) {
@@ -583,11 +590,13 @@ do_open:
     {
     int flags = translate_open_flags(linux_flags);
     if (beneath_rootfd >= 0) flags |= O_RESOLVE_BENEATH;
-    int host_fd = openat(host_dirfd, open_path, flags, mode);
+    int host_fd = openat(host_dirfd, open_path, flags,
+                         mode | (create_mode ? hl_umask_file : 0));
     int open_errno = errno;
     if (beneath_rootfd >= 0) { close(beneath_rootfd); beneath_rootfd = -1; }
     /* Rooted miss that looked like a host path: try sysroot basename. */
-    if (host_fd < 0 && path[0] == '/' && !create_mode) {
+    if (host_fd < 0 && path[0] == '/' && !create_mode && !hl_vfs_chrooted() &&
+        !bound_account_file) {
         const char *sr = resolve_sysroot_path(path, sysroot_buf,
                                               sizeof(sysroot_buf));
         if (sr != path) {
@@ -620,14 +629,23 @@ do_open:
     /* For directories, create a DIR* for subsequent getdents64 calls */
     if (is_dir) {
         int dup_fd = dup(host_fd);
-        if (dup_fd >= 0) {
-            DIR *dir = fdopendir(dup_fd);
-            if (dir) {
-                fd_table[guest_fd].dir = dir;
-            } else {
-                close(dup_fd);
-            }
+        DIR *dir = dup_fd >= 0 ? fdopendir(dup_fd) : NULL;
+        if (!dir) {
+            int saved = errno;
+            if (dup_fd >= 0) close(dup_fd);
+            fd_snapshot_and_close(guest_fd, &(fd_entry_t){0});
+            close(host_fd);
+            errno = saved;
+            return linux_errno();
         }
+        hl_dir_stream_t *state = hl_dir_stream_new(dir);
+        if (!state) {
+            closedir(dir);
+            fd_snapshot_and_close(guest_fd, &(fd_entry_t){0});
+            close(host_fd);
+            return -LINUX_ENOMEM;
+        }
+        fd_table[guest_fd].dir = state;
     }
 
     return guest_fd;
@@ -784,7 +802,8 @@ int64_t sys_newfstatat(guest_t *g, int dirfd, uint64_t path_gva,
             mac_st.st_nlink = 1;
         } else {
             /* Try /proc interception first (macOS has no /proc filesystem) */
-            int intercepted = proc_intercept_stat(path, &mac_st);
+            int intercepted = proc_intercept_stat(path, &mac_st,
+                                                  flags & LINUX_AT_SYMLINK_NOFOLLOW);
             if (intercepted == -1) return linux_errno();
             if (intercepted == -2) {
                 char hostbuf[LINUX_PATH_MAX];
@@ -919,7 +938,8 @@ int64_t sys_statx(guest_t *g, int dirfd, uint64_t path_gva,
             goto statx_have_stat;
         }
         {
-            int pi = proc_intercept_stat(path, &mac_st);
+            int pi = proc_intercept_stat(path, &mac_st,
+                                         flags & LINUX_AT_SYMLINK_NOFOLLOW);
             if (pi == -1) return linux_errno();
             if (pi == 0) goto statx_have_stat;
         }
@@ -943,8 +963,8 @@ statx_have_stat:
     sx.stx_mask = STATX_BASIC_STATS;
     sx.stx_blksize = (uint32_t)mac_st.st_blksize;
     sx.stx_nlink = (uint32_t)mac_st.st_nlink;
-    sx.stx_uid = mac_st.st_uid;
-    sx.stx_gid = mac_st.st_gid;
+    sx.stx_uid = hl_id_host_to_guest_uid(mac_st.st_uid);
+    sx.stx_gid = hl_id_host_to_guest_gid(mac_st.st_gid);
     sx.stx_mode = (uint16_t)mac_st.st_mode;
     sx.stx_ino = mac_st.st_ino;
     sx.stx_size = mac_st.st_size;
@@ -1004,16 +1024,9 @@ int64_t sys_dup(int oldfd) {
         return -LINUX_ENOMEM;
     }
 
-    /* Create a fresh DIR* for directory FDs (see sys_dup3 comment) */
     if (fd_table[oldfd].type == FD_DIR) {
-        int dir_fd = dup(new_host_fd);
-        if (dir_fd >= 0) {
-            DIR *dir = fdopendir(dir_fd);
-            if (dir)
-                fd_table[guest_fd].dir = dir;
-            else
-                close(dir_fd);
-        }
+        fd_table[guest_fd].dir = fd_table[oldfd].dir;
+        hl_dir_stream_retain(fd_table[guest_fd].dir);
     }
     /* FD_DEVICE's non-owning registry pointer must carry so fstat on the dup
      * keeps the Linux device numbers (V6). */
@@ -1024,6 +1037,12 @@ int64_t sys_dup(int oldfd) {
         hl_vdir_retain(fd_table[oldfd].dir);
         fd_table[guest_fd].dir = fd_table[oldfd].dir;
     }
+    /* Carry flock(2)-namespace membership: the lock is per open file
+     * description, so the duplicate joins the source's group (fd_lock
+     * held for the table write; see flock_ns.h). */
+    pthread_mutex_lock(&fd_lock);
+    hl_flock_dup(oldfd, guest_fd);
+    pthread_mutex_unlock(&fd_lock);
 
     return guest_fd;
 }
@@ -1059,20 +1078,16 @@ int64_t sys_dup3(int oldfd, int newfd, int linux_flags) {
         fd_table[newfd].dir = dup3_src_dir;
     }
 
-    /* For directory FDs, create a fresh DIR* for the new entry.
-     * dup() only duplicates the kernel fd — the C library DIR*
-     * (used by our getdents64 emulation via readdir) must be
-     * created separately to maintain independent directory state. */
     if (fd_table[oldfd].type == FD_DIR) {
-        int dir_fd = dup(new_host_fd);
-        if (dir_fd >= 0) {
-            DIR *dir = fdopendir(dir_fd);
-            if (dir)
-                fd_table[newfd].dir = dir;
-            else
-                close(dir_fd);
-        }
+        fd_table[newfd].dir = fd_table[oldfd].dir;
+        hl_dir_stream_retain(fd_table[newfd].dir);
     }
+    /* Carry flock(2)-namespace membership across the dup (see sys_dup).
+     * The overwriting fd_alloc_at() above already retired whatever the
+     * old newfd slot held. */
+    pthread_mutex_lock(&fd_lock);
+    hl_flock_dup(oldfd, newfd);
+    pthread_mutex_unlock(&fd_lock);
 
     return newfd;
 }
@@ -1147,17 +1162,14 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
         }
         if (cmd == 1030)
             fd_table[gfd].linux_flags |= LINUX_O_CLOEXEC;
-        /* Create fresh DIR* for directory FDs (see sys_dup3 comment) */
         if (fd_table[fd].type == FD_DIR) {
-            int dir_fd = dup(new_host);
-            if (dir_fd >= 0) {
-                DIR *dir = fdopendir(dir_fd);
-                if (dir)
-                    fd_table[gfd].dir = dir;
-                else
-                    close(dir_fd);
-            }
+            fd_table[gfd].dir = fd_table[fd].dir;
+            hl_dir_stream_retain(fd_table[gfd].dir);
         }
+        /* Carry flock(2)-namespace membership across the dup (see sys_dup) */
+        pthread_mutex_lock(&fd_lock);
+        hl_flock_dup(fd, gfd);
+        pthread_mutex_unlock(&fd_lock);
         return gfd;
     }
     case 1: /* F_GETFD */
@@ -1207,21 +1219,40 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
         memcpy(&l_start,  lflock + 8, 8);   /* offset 8 due to padding */
         memcpy(&l_len,    lflock + 16, 8);
 
+        /* Linux l_type values are NOT the macOS ones (F_RDLCK=0 vs 1,
+         * F_WRLCK=1 vs 3); translate, and reject anything else.  F_GETLK
+         * only takes F_RDLCK/F_WRLCK on Linux (F_UNLCK is EINVAL there). */
+        int mac_type = linux_to_mac_flock_type(l_type);
+        if (mac_type < 0 ||
+            (cmd == 5 && l_type == LINUX_F_UNLCK))
+            return -LINUX_EINVAL;
+
         struct flock mac_fl = {
             .l_start  = l_start,
             .l_len    = l_len,
             .l_pid    = 0,
-            .l_type   = l_type,   /* F_RDLCK=0, F_WRLCK=1, F_UNLCK=2 same on both */
+            .l_type   = mac_type,
             .l_whence = l_whence, /* SEEK_SET=0, SEEK_CUR=1, SEEK_END=2 same */
         };
 
         int mac_cmd = (cmd == 5) ? F_GETLK : (cmd == 6) ? F_SETLK : F_SETLKW;
-        if (fcntl(host_fd, mac_cmd, &mac_fl) < 0)
+        if (fcntl(host_fd, mac_cmd, &mac_fl) < 0) {
+            /* A conflicting lock: Linux returns EACCES for F_SETLK
+             * but EAGAIN for F_SETLKW; macOS uses EAGAIN for both. */
+            if (errno == EAGAIN && mac_cmd == F_SETLK)
+                return -LINUX_EACCES;
             return linux_errno();
+        }
 
-        /* For F_GETLK, write back the result */
+        /* For F_GETLK, write back the result.  The kernel returns one
+         * of the three macOS lock types, so the name-based translation
+         * back to Linux values always succeeds.  The holder's l_pid is
+         * passed through unchanged: on Linux fl_owner is an opaque
+         * cookie the kernel never dereferences, so the reported pid
+         * stays as the kernel fills it (nfsd relies on this). */
         if (cmd == 5) {
-            int16_t rt = mac_fl.l_type, rw = mac_fl.l_whence;
+            int16_t rt = (int16_t)mac_to_linux_flock_type(mac_fl.l_type);
+            int16_t rw = mac_fl.l_whence;
             int64_t rs = mac_fl.l_start, rl = mac_fl.l_len;
             int32_t rp = mac_fl.l_pid;
             memset(lflock, 0, sizeof(lflock));
@@ -1306,6 +1337,32 @@ int64_t sys_close_range(unsigned int first, unsigned int last,
 
 /* ---------- directory operations ---------- */
 
+hl_dir_stream_t *hl_dir_stream_new(void *stream) {
+    hl_dir_stream_t *state = malloc(sizeof(*state));
+    if (!state) return NULL;
+    int rc = pthread_mutex_init(&state->lock, NULL);
+    if (rc) {
+        free(state);
+        errno = rc;
+        return NULL;
+    }
+    atomic_init(&state->refs, 1);
+    state->stream = stream;
+    return state;
+}
+
+void hl_dir_stream_retain(hl_dir_stream_t *state) {
+    if (state) atomic_fetch_add(&state->refs, 1);
+}
+
+void hl_dir_stream_release(hl_dir_stream_t *state) {
+    if (state && atomic_fetch_sub(&state->refs, 1) == 1) {
+        closedir(state->stream);
+        pthread_mutex_destroy(&state->lock);
+        free(state);
+    }
+}
+
 /* getdents64: read directory entries from a guest directory fd.
  * Uses the persistent DIR* stored in fd_table (created by openat). */
 int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
@@ -1343,12 +1400,20 @@ int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
         return (int64_t)pos;
     }
 
-    DIR *dir = (DIR *)fd_table[fd].dir;
-    if (!dir) return -LINUX_ENOTDIR;
+    pthread_mutex_lock(&fd_lock);
+    hl_dir_stream_t *state = fd_table[fd].type == FD_DIR ? fd_table[fd].dir : NULL;
+    hl_dir_stream_retain(state);
+    pthread_mutex_unlock(&fd_lock);
+    if (!state) return -LINUX_ENOTDIR;
+    DIR *dir = state->stream;
 
-    if (!guest_ptr(g, buf_gva)) return -LINUX_EFAULT;
+    if (!guest_ptr(g, buf_gva)) {
+        hl_dir_stream_release(state);
+        return -LINUX_EFAULT;
+    }
 
     size_t guest_pos = 0;
+    int64_t result;
     struct dirent *de;
 
     /* Temp buffer for dirent serialization — max dirent64 is 280 bytes
@@ -1357,6 +1422,7 @@ int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
      * 2MB block crossings that raw memcpy into guest_ptr() cannot. */
     uint8_t entry_buf[280];
 
+    pthread_mutex_lock(&state->lock);
     while (1) {
         /* Save position BEFORE readdir so we can rewind if the entry
          * doesn't fit.  macOS telldir returns an opaque cookie —
@@ -1395,13 +1461,19 @@ int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
         if (pad_start < reclen)
             memset(entry_buf + pad_start, 0, reclen - pad_start);
 
-        if (guest_write(g, buf_gva + guest_pos, entry_buf, reclen) < 0)
-            return guest_pos > 0 ? (int64_t)guest_pos : -LINUX_EFAULT;
+        if (guest_write(g, buf_gva + guest_pos, entry_buf, reclen) < 0) {
+            result = guest_pos > 0 ? (int64_t)guest_pos : -LINUX_EFAULT;
+            goto out;
+        }
 
         guest_pos += reclen;
     }
 
-    return (int64_t)guest_pos;
+    result = (int64_t)guest_pos;
+out:
+    pthread_mutex_unlock(&state->lock);
+    hl_dir_stream_release(state);
+    return result;
 }
 
 int64_t sys_chdir(guest_t *g, uint64_t path_gva) {
@@ -1419,22 +1491,22 @@ int64_t sys_chroot(guest_t *g, uint64_t path_gva) {
     char path[LINUX_PATH_MAX];
     if (guest_read_str(g, path_gva, path, sizeof(path)) < 0)
         return -LINUX_EFAULT;
-    /* Emulate chroot by updating the sysroot prefix.  All path resolution
-     * already redirects through sysroot.  chroot("/") is a no-op — the
-     * guest already sees "/" as root, and resetting sysroot to "/" would
-     * break dynamic linker resolution.  Real chroot() requires root and
-     * doesn't make sense in hl's single-process VM.  This enables
-     * coreutils stdbuf (which does fork → chroot("/") → exec) and the
-     * chroot coreutil itself. */
-    if (strcmp(path, "/") != 0 && hl_vfs_mode() == HL_FS_ROOTED) {
-        /* Resolve first: storing an unresolved guest path as the host
-         * sysroot prefix corrupted every later absolute resolution. */
+    if (hl_vfs_mode() == HL_FS_ROOTED) {
         hl_vfs_resolve_t r;
         int rc = hl_vfs_resolve_at(LINUX_AT_FDCWD, path, 1, 0, &r);
         if (rc < 0) return rc;
+        if (r.is_virtual) {
+            if (!hl_vfs_is_synthetic_dir(r.guest_abs)) return -LINUX_ENOTDIR;
+            rc = hl_vfs_set_root(r.guest_abs);
+            if (rc == 0 && !hl_vfs_chrooted())
+                proc_set_sysroot(hl_vfs_sysroot());
+            return rc;
+        }
         struct stat rst;
         if (stat(r.host_path, &rst) < 0) return linux_errno();
         if (!S_ISDIR(rst.st_mode)) return -LINUX_ENOTDIR;
+        rc = hl_vfs_set_root(r.guest_abs);
+        if (rc < 0) return rc;
         proc_set_sysroot(r.host_path);
         return 0;
     }
@@ -1502,24 +1574,31 @@ int64_t sys_lseek(int fd, int64_t offset, int whence) {
      * two-pass readdir (count, rewind, re-read); without this, the
      * second pass is empty → open_dir fails → infinite tryagain on
      * "/" → UI hang/freeze on "Add file". */
-    if (fd >= 0 && fd < FD_TABLE_SIZE &&
-        fd_table[fd].type == FD_DIR && fd_table[fd].dir) {
-        DIR *dir = (DIR *)fd_table[fd].dir;
+    pthread_mutex_lock(&fd_lock);
+    hl_dir_stream_t *state = fd >= 0 && fd < FD_TABLE_SIZE &&
+                             fd_table[fd].type == FD_DIR ? fd_table[fd].dir : NULL;
+    hl_dir_stream_retain(state);
+    pthread_mutex_unlock(&fd_lock);
+    if (state) {
+        DIR *dir = state->stream;
+        int64_t result;
+        pthread_mutex_lock(&state->lock);
         if (whence == SEEK_SET && offset == 0) {
             rewinddir(dir);
-            return 0;
-        }
-        if (whence == SEEK_CUR && offset == 0) {
+            result = 0;
+        } else if (whence == SEEK_CUR && offset == 0) {
             /* telldir cookie — opaque; musl may probe position */
-            return (int64_t)telldir(dir);
-        }
-        if (whence == SEEK_SET) {
+            result = (int64_t)telldir(dir);
+        } else if (whence == SEEK_SET) {
             /* Opaque d_off from a prior getdents64 d_off field */
             seekdir(dir, (long)offset);
-            return offset;
+            result = offset;
+        } else {
+            result = -LINUX_EINVAL;
         }
-        /* SEEK_END / SEEK_CUR nonzero: not meaningful for DIR* */
-        return -LINUX_EINVAL;
+        pthread_mutex_unlock(&state->lock);
+        hl_dir_stream_release(state);
+        return result;
     }
 
     off_t ret = lseek(host_fd, offset, whence);
@@ -1666,11 +1745,11 @@ int64_t sys_mkdirat(guest_t *g, int dirfd, uint64_t path_gva, int mode) {
                              O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_RESOLVE_BENEATH);
                 opened_parent = 1;
             }
-            rc = (pfd >= 0) ? mkdirat(pfd, leaf, (mode_t)mode) : -1;
+            rc = (pfd >= 0) ? mkdirat(pfd, leaf, (mode_t)(mode | hl_umask_dir)) : -1;
             if (opened_parent && pfd >= 0) close(pfd);
             close(rootfd);
         } else {
-            rc = mkdirat(host_dirfd, host_path, (mode_t)mode);
+            rc = mkdirat(host_dirfd, host_path, (mode_t)(mode | hl_umask_dir));
         }
         if (rc < 0) return linux_errno();
         return 0;
@@ -1771,9 +1850,19 @@ int64_t sys_mknodat(guest_t *g, int dirfd, uint64_t path_gva,
         return 0;
     }
 
-    if (S_ISREG(mode) || (mode & S_IFMT) == 0) {
+    /* Regular files, and (level-0 fake) device nodes: create an
+     * empty file.  macOS denies mknod of real device nodes to
+     * non-root, and the guest is never root, so chr/blk/sock mknod
+     * calls are satisfied with a size-0 regular file: the path
+     * exists and the call succeeds, which is what rpm scriptlets
+     * and friends need (they do not re-check the node type).
+     * (In rooted mode /dev is a read-only virtual registry, so this
+     * fallback only fires for paths outside the virtual mounts.) */
+    if (S_ISREG(mode) || S_ISSOCK(mode) || S_ISCHR(mode) ||
+        S_ISBLK(mode) || (mode & S_IFMT) == 0) {
+        int extra = (S_ISREG(mode) || (mode & S_IFMT) == 0) ? hl_umask_file : 0;
         int fd = openat(host_dirfd, host_path, O_CREAT | O_WRONLY | O_EXCL,
-                        mode & 0777);
+                        (mode | extra) & 0777);
         if (fd < 0) return linux_errno();
         close(fd);
         return 0;
@@ -1868,7 +1957,7 @@ int64_t sys_faccessat(guest_t *g, int dirfd, uint64_t path_gva,
         return 0;
 
     struct stat dummy_st;
-    if (proc_intercept_stat(path, &dummy_st) == 0)
+    if (proc_intercept_stat(path, &dummy_st, flags & LINUX_AT_SYMLINK_NOFOLLOW) == 0)
         return 0;
 
     char hostbuf[LINUX_PATH_MAX];
@@ -1931,9 +2020,21 @@ int64_t sys_truncate(guest_t *g, uint64_t path_gva, int64_t length) {
 
 /* ---------- permissions/ownership ---------- */
 
+static uint32_t chmod_extra_bits(mode_t type) {
+    if (S_ISDIR(type)) return (uint32_t)hl_umask_dir;
+    if (S_ISREG(type)) return (uint32_t)hl_umask_file;
+    return 0;
+}
+
 int64_t sys_fchmod(int fd, uint32_t mode) {
     int host_fd = fd_to_host(fd);
     if (host_fd < 0) return -LINUX_EBADF;
+    if (hl_umask_dir || hl_umask_file) {
+        struct stat st;
+        if (fstat(host_fd, &st) < 0)
+            return linux_errno();
+        mode |= chmod_extra_bits(st.st_mode);
+    }
     if (fchmod(host_fd, mode) < 0)
         return linux_errno();
     return 0;
@@ -1973,6 +2074,31 @@ int64_t sys_fchmodat(guest_t *g, int dirfd, uint64_t path_gva,
         char rel[LINUX_PATH_MAX];
         int rootfd = beneath_dirfd(mnt, host_path, rel, sizeof(rel));
         int rc;
+        if (hl_umask_dir || hl_umask_file) {
+            int basefd = rootfd >= 0 ? rootfd : host_dirfd;
+            const char *name = rootfd >= 0 ? rel : host_path;
+            int beneath = rootfd >= 0 ? AT_RESOLVE_BENEATH : 0;
+            int fd = openat(basefd, name, O_EVTONLY | O_CLOEXEC | O_NONBLOCK |
+                            (rootfd >= 0 ? O_RESOLVE_BENEATH : 0));
+            struct stat st;
+            if (fd >= 0) {
+                rc = fstat(fd, &st);
+                if (rc == 0)
+                    rc = fchmod(fd, mode | chmod_extra_bits(st.st_mode));
+                int saved_errno = errno;
+                close(fd);
+                if (rootfd >= 0) close(rootfd);
+                if (rc < 0) { errno = saved_errno; return linux_errno(); }
+                return 0;
+            }
+            if (fstatat(basefd, name, &st, beneath) < 0) {
+                int saved_errno = errno;
+                if (rootfd >= 0) close(rootfd);
+                errno = saved_errno;
+                return linux_errno();
+            }
+            mode |= chmod_extra_bits(st.st_mode);
+        }
         if (rootfd >= 0) {
             rc = fchmodat(rootfd, rel, mode, mac_flags | AT_RESOLVE_BENEATH);
             close(rootfd);
@@ -2003,17 +2129,33 @@ int64_t sys_fchownat(guest_t *g, int dirfd, uint64_t path_gva,
         if (host_dirfd == -1) return -LINUX_EBADF;
     }
 
+    /* Map the requested ownership to the host side of the identity
+     * mapping (no-op unless hl --user was given).  (uid_t)-1
+     * ("keep owner") never equals the mapped guest uid, so it passes
+     * through and keeps its meaning. */
+    uint32_t host_owner = hl_id_guest_to_host_uid(owner);
+    uint32_t host_group = hl_id_guest_to_host_gid(group);
+
     int mac_flags = translate_at_flags(flags);
     {
         char rel[LINUX_PATH_MAX];
         int rootfd = beneath_dirfd(mnt, host_path, rel, sizeof(rel));
         int rc;
         if (rootfd >= 0) {
-            rc = fchownat(rootfd, rel, owner, group,
+            rc = fchownat(rootfd, rel, host_owner, host_group,
                           mac_flags | AT_RESOLVE_BENEATH);
             close(rootfd);
         } else {
-            rc = fchownat(host_dirfd, host_path, owner, group, mac_flags);
+            rc = fchownat(host_dirfd, host_path, host_owner, host_group, mac_flags);
+        }
+        if (rc < 0 && errno == EPERM && hl_id_mapped() &&
+            hl_id_guest_uid() == 0) {
+            /* Level-0 fake (cf. the mknod fake): guest root may chown
+             * to anything, but the non-root host user cannot change
+             * ownership to a group outside its own.  Report success;
+             * the host keeps the invoking user as owner, and stat()
+             * maps that back to the guest uid. */
+            rc = 0;
         }
         if (rc < 0) return linux_errno();
     }
@@ -2023,7 +2165,13 @@ int64_t sys_fchownat(guest_t *g, int dirfd, uint64_t path_gva,
 int64_t sys_fchown(int fd, uint32_t owner, uint32_t group) {
     int host_fd = fd_to_host(fd);
     if (host_fd < 0) return -LINUX_EBADF;
-    if (fchown(host_fd, owner, group) < 0)
+    uint32_t host_owner = hl_id_guest_to_host_uid(owner);
+    uint32_t host_group = hl_id_guest_to_host_gid(group);
+    int rc = fchown(host_fd, host_owner, host_group);
+    if (rc < 0 && errno == EPERM && hl_id_mapped() &&
+        hl_id_guest_uid() == 0)
+        rc = 0;  /* Level-0 fake, as in sys_fchownat(). */
+    if (rc < 0)
         return linux_errno();
     return 0;
 }

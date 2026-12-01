@@ -123,6 +123,7 @@ struct guest_t;  /* Forward declaration */
 /* Load and parse an ELF64 file. Validates header, extracts PT_LOAD info.
  * Returns 0 on success, -1 on failure. Does NOT copy to guest yet. */
 int elf_load(const char *path, elf_info_t *info);
+int elf_load_exec(const char *path, elf_info_t *info);
 
 /* Copy ELF segments into guest memory. Call after elf_load() and guest_init().
  * Also copies program headers into guest memory for AT_PHDR.
@@ -132,6 +133,22 @@ int elf_load(const char *path, elf_info_t *info);
 int elf_map_segments(const elf_info_t *info, const char *path,
                      void *guest_base, uint64_t guest_size,
                      uint64_t load_base);
+
+/* Parse the shebang ("#!") line of a script, the way the Linux kernel
+ * does in binfmt_script: the program that actually runs is the
+ * interpreter named on the first line, with at most one optional
+ * argument.
+ *
+ * <script> is the HOST path of the script file. On success, returns 0
+ * and stores the interpreter path in *interp (pointing into <line>,
+ * NUL-terminated); *interp_arg points into <line> at the optional
+ * argument, or NULL if the line has none. The caller owns <line> and
+ * must keep it alive for as long as the returned pointers are used.
+ *
+ * Returns -ENOENT if the script cannot be opened, -ENOEXEC if it is
+ * not a shebang script (missing/empty interpreter). */
+int elf_parse_shebang(const char *script, char *line, size_t line_sz,
+                      const char **interp, const char **interp_arg);
 
 /* Resolve a PT_INTERP path against a sysroot directory.
  * Tries three strategies:

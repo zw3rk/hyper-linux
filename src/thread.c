@@ -62,8 +62,9 @@ void thread_register_main(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
     t->on_altstack     = 0;
     thread_ptrace_init(t);
 
-    /* Slot 0 is consumed by main thread */
-    sp_el1_allocated = 1ULL;
+    uint64_t top = GUEST_IPA_BASE + SHIM_DATA_BASE + BLOCK_2MB;
+    uint64_t slot = sp_el1 <= top ? (top - sp_el1) / 4096 : MAX_THREADS;
+    sp_el1_allocated = slot < MAX_THREADS ? (1ULL << slot) : 1ULL;
 
     pthread_mutex_unlock(&thread_lock);
 
@@ -281,6 +282,12 @@ uint64_t thread_alloc_sp_el1(void) {
     return sp;
 }
 
+void thread_free_sp_el1(uint64_t sp) {
+    pthread_mutex_lock(&thread_lock);
+    thread_free_sp_el1_locked(sp);
+    pthread_mutex_unlock(&thread_lock);
+}
+
 void thread_for_each(void (*fn)(thread_entry_t *t, void *ctx), void *ctx) {
     pthread_mutex_lock(&thread_lock);
     for (int i = 0; i < MAX_THREADS; i++) {
@@ -431,7 +438,7 @@ void thread_ptrace_cont(thread_entry_t *t, int sig) {
     pthread_mutex_unlock(&thread_lock);
 }
 
-int64_t thread_ptrace_wait(int64_t tracer_tid, int pid, int *out_status,
+int64_t thread_ptrace_wait(int64_t tracer_tid, int pid, int64_t pgid, int *out_status,
                             int options) {
     int wnohang = (options & 1); /* WNOHANG = 1 on Linux */
 
@@ -454,6 +461,7 @@ int64_t thread_ptrace_wait(int64_t tracer_tid, int pid, int *out_status,
 
             /* If pid > 0, match only specific TID */
             if (pid > 0 && t->guest_tid != pid) continue;
+            if (pgid && t->wait_pgid != pgid) continue;
 
             found_any = 1;
 
@@ -505,6 +513,7 @@ int64_t thread_ptrace_wait(int64_t tracer_tid, int pid, int *out_status,
             if (t->is_vm_clone && t->parent_tid == tracer_tid) is_child = 1;
             if (!is_child) continue;
             if (pid > 0 && t->guest_tid != pid) continue;
+            if (pgid && t->wait_pgid != pgid) continue;
 
             pthread_cond_wait(&t->ptrace_cond, &thread_lock);
             break;  /* Re-scan after wakeup */

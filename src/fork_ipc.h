@@ -18,6 +18,10 @@
  * enters vCPU run loop. Called from hl.c when --fork-child is specified.
  * Returns the process exit code. */
 int fork_child_main(int ipc_fd, int verbose, int timeout_sec);
+int fork_vfork_detach(guest_t *g);
+extern int hl_fork_pool_size;
+int fork_pool_worker(int ipc_fd, int registry_fd, uint32_t ipa_bits);
+void fork_pool_start(uint32_t ipa_bits, int verbose);
 
 /* Clone syscall: spawn a new host hl process with IPC state transfer.
  * Returns child guest PID to parent, or negative Linux errno. */

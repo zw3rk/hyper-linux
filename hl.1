@@ -11,12 +11,18 @@
 .Op Fl hvV
 .Op Fl t Ar seconds
 .Op Fl -timeout Ar seconds
+.Op Fl -fork-pool Ar size
+.Op Fl -umask-dir Ar octal
+.Op Fl -umask-file Ar octal
 .Op Fl -sysroot Ar path
 .Op Fl -fs-mode Ar legacy|rooted
 .Op Fl -bind Ar host:guest
 .Op Fl -guest-home Ar path
 .Op Fl -guest-cwd Ar path
 .Op Fl -isolated
+.Op Fl -user Ar uid\[:gid\]
+.Op Fl -map-uid Ar host:guest\[:count\[:guest_count\]\]
+.Op Fl -map-gid Ar host:guest\[:count\[:guest_count\]\]
 .Op Fl -app-profile
 .Op Fl -trace Ar categories
 .Op Fl -audio-backend Ar name
@@ -69,6 +75,14 @@ Print the version string and exit.
 Enable verbose output on stderr.
 Shows ELF loading details, page table layout, vCPU register
 configuration, and syscall-level diagnostics.
+.It Fl -umask-dir Ar octal
+Add bits to directory creation and chmod modes.
+The process umask still applies to creation.
+Default: 0.
+.It Fl -umask-file Ar octal
+Add bits to regular-file creation and chmod modes.
+The process umask still applies to creation.
+Default: 0.
 .It Fl t Ar seconds , Fl -timeout Ar seconds
 Opt-in hang watchdog for the main vCPU.
 Default: 0 (off).
@@ -89,6 +103,21 @@ guest makes no VM exits and was killed by the old 10-second default.
 It covers the main vCPU only and is inherited by
 .Fl -fork-child
 processes.
+.It Fl -fork-pool Ar size
+Pre-create up to
+.Ar size
+idle fork children across the guest process tree (0..1024).
+The default is the number of online host logical CPUs; 0 disables the pool.
+If the CPU count cannot be determined or exceeds 1024, specify a size.
+Each worker holds a VM and vCPU and can be used once.
+The pool refills asynchronously; when no worker is ready, fork uses the
+normal spawn path.
+Workers still receive the complete fork state and remain direct host
+children of the guest parent.
+Each parent may hold up to half the tree-wide limit (rounded up), leaving
+capacity for other parents.
+The initial process starts its pool immediately; descendants start theirs
+on their first fork.
 .It Fl -sysroot Ar path
 Path to a sysroot directory containing the dynamic linker and shared
 libraries (musl or glibc).
@@ -142,6 +171,53 @@ and do not set the default guest CWD.
 Useful for hermetic runs or explicit
 .Fl -bind
 profiles only.
+.It Fl -user Ar uid\[:gid\]
+Set the process's current guest identity: what
+.Xr getuid 2 ,
+.Xr geteuid 2 ,
+.Xr getresuid 2 ,
+.Xr getgroups 3
+and
+.Pa /proc/PID/status
+report.
+Default: uid 1000, gid 1000 (the identity upstream
+.Nm
+always presented).
+The flag also maps the invoking host user to that guest
+uid/gid, so files owned by the host user appear owned by the
+guest identity and
+.Xr chown 2
+requests map back.
+With a mapping active, stat(2)/statx(2) ownership is
+translated host to guest and
+.Xr chown 2
+guest to host; a guest-root chown the non-root host user cannot
+perform is reported as succeeding (a level-0 fake, cf.\ the
+mknod fake — the host keeps the invoking user as owner).
+.It Fl -map-uid Ar host:guest\[:count\[:guest_count\]\]
+Add a range entry in the style of the kernel's uid_map
+(host/outer first, repeatable): the
+.Ar count
+host uids from
+.Ar host
+map onto the guest uids from
+.Ar guest .
+One omitted
+.Ar count
+defaults to 1; when one
+.Ar count
+is given it widens both sides, and two give per-side widths, so a
+host range can map onto a single guest uid and back (the reverse
+direction collapses to the range start).
+.It Fl -map-gid Ar host:guest\[:count\[:guest_count\]\]
+As
+.Fl -map-uid ,
+but for gid.
+First matching explicit entry wins, then the
+.Fl -user
+self entry, then pass-through; (uid_t)-1 (the chown
+.quot "keep owner"
+sentinel) always passes through.
 .It Fl -app-profile
 Install the fuller rooted app profile (home, Music, Desktop,
 Documents, Downloads, /Volumes, virtual /dev and /proc).
@@ -237,6 +313,12 @@ setuid, setgid, setreuid, setregid, setresuid, getresuid, setresgid,
 getresgid, setpriority, getpriority, setpgid, getpgid, setsid,
 getgroups, getrusage, getrlimit, setrlimit, sched_getaffinity,
 sched_setaffinity, prlimit64, sysinfo.
+.Pp
+Forked guest processes inherit their guest process group and session;
+group-based waits use guest identities rather than host process groups.
+The initial process starts in a synthetic session.
+In-process CLONE_VM children inherit their group for wait4 matching, but
+do not have independent process-group/session management or waitid support.
 .Ss I/O Optimization and Sync
 fallocate, sendfile, sync, fsync, fdatasync, msync, sched_yield,
 copy_file_range, splice, vmsplice, tee, fadvise64.

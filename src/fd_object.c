@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "fd_object.h"
+#include "flock_ns.h"
 #include "syscall.h"
 #include "syscall_internal.h"
 #include "trace.h"
@@ -107,7 +108,7 @@ void hl_descriptor_release(hl_descriptor_t *d) {
         }
         if (d->dir) {
             if (d->type == FD_DIR)
-                closedir((DIR *)d->dir);
+                hl_dir_stream_release(d->dir);
             else if (d->type == FD_EPOLL)
                 free(d->dir);
             d->dir = NULL;
@@ -304,7 +305,7 @@ int hl_fd_remove(int guest_fd, hl_fd_detached_t *out) {
  * detached_finish) must route through this so the whitelist cannot drift. */
 void hl_fd_free_dir(int type, void *dir) {
     if (!dir) return;
-    if (type == FD_DIR) closedir((DIR *)dir);
+    if (type == FD_DIR) hl_dir_stream_release(dir);
     else if (type == FD_EPOLL) free(dir);
     else if (type == FD_VIRTUAL_DIR) hl_vdir_release(dir);  /* refcounted */
     /* FD_DEVICE and everything else: not owned here. */
@@ -415,6 +416,10 @@ int hl_fd_dup_from(int oldfd, int minfd, int cloexec) {
     fd_table[gfd].linux_flags =
         (fd_table[gfd].linux_flags & ~LINUX_O_CLOEXEC) | new_fd_flags;
     atomic_store(&nd->fd_flags, new_fd_flags);
+    /* Carry flock(2)-namespace membership: the dup shares the
+     * open-file description, so it joins the source's lock group
+     * (fd_lock already held — see flock_ns.h). */
+    hl_flock_dup(oldfd, gfd);
     pthread_mutex_unlock(&fd_lock);
 
     hl_fd_put(&ref);
@@ -485,6 +490,9 @@ int hl_fd_dup3(int oldfd, int newfd, int flags) {
     else {
         fd_table[newfd].linux_flags = (int)fd_flags;
     }
+    /* Carry flock(2)-namespace membership across the dup (the
+     * overwriting hl_fd_remove() above already retired the old slot's). */
+    hl_flock_dup(oldfd, newfd);
     pthread_mutex_unlock(&fd_lock);
 
     hl_fd_put(&ref);

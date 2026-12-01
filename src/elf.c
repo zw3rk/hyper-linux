@@ -14,21 +14,26 @@
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <errno.h>
 #include <sys/stat.h>
 
-int elf_load(const char *path, elf_info_t *info) {
+static int elf_load_impl(const char *path, elf_info_t *info, int quiet_missing) {
     memset(info, 0, sizeof(*info));
 
     FILE *f = fopen(path, "rb");
     if (!f) {
-        perror(path);
+        if (!quiet_missing || errno != ENOENT)
+            perror(path);
         return -1;
     }
 
     /* Read ELF header */
     elf64_ehdr_t ehdr;
-    if (fread(&ehdr, sizeof(ehdr), 1, f) != 1) {
-        fprintf(stderr, "%s: failed to read ELF header\n", path);
+    size_t hdr_len = fread(&ehdr, 1, sizeof(ehdr), f);
+    if (hdr_len != sizeof(ehdr)) {
+        if (ferror(f) || hdr_len < 2 ||
+            ehdr.e_ident[0] != '#' || ehdr.e_ident[1] != '!')
+            fprintf(stderr, "%s: failed to read ELF header\n", path);
         fclose(f);
         return -1;
     }
@@ -36,7 +41,8 @@ int elf_load(const char *path, elf_info_t *info) {
     /* Validate magic */
     if (ehdr.e_ident[0] != ELFMAG0 || ehdr.e_ident[1] != ELFMAG1 ||
         ehdr.e_ident[2] != ELFMAG2 || ehdr.e_ident[3] != ELFMAG3) {
-        fprintf(stderr, "%s: not an ELF file\n", path);
+        if (ehdr.e_ident[0] != '#' || ehdr.e_ident[1] != '!')
+            fprintf(stderr, "%s: not an ELF file\n", path);
         fclose(f);
         return -1;
     }
@@ -182,6 +188,14 @@ int elf_load(const char *path, elf_info_t *info) {
     return 0;
 }
 
+int elf_load(const char *path, elf_info_t *info) {
+    return elf_load_impl(path, info, 0);
+}
+
+int elf_load_exec(const char *path, elf_info_t *info) {
+    return elf_load_impl(path, info, 1);
+}
+
 int elf_map_segments(const elf_info_t *info, const char *path,
                      void *guest_base, uint64_t guest_size,
                      uint64_t load_base) {
@@ -275,9 +289,13 @@ int elf_map_segments(const elf_info_t *info, const char *path,
          * the kernel maps zero-filled pages beyond memsz. If we only
          * zero up to memsz, stale data from a previous execve persists
          * in the page tail and corrupts the new program's allocator. */
-        uint64_t zero_len = (memsz + 4095) & ~4095ULL;
-        if (gpa + zero_len > guest_size)
-            zero_len = guest_size - gpa;
+        uint64_t zero_len = memsz;
+        if (memsz != 0) {
+            uint64_t end = gpa + memsz;
+            uint64_t tail = (4096 - (end & 4095)) & 4095;
+            if (tail > guest_size - end) tail = guest_size - end;
+            zero_len += tail;
+        }
         memset((uint8_t *)guest_base + gpa, 0, zero_len);
 
         /* Copy file contents */
@@ -328,4 +346,58 @@ void elf_resolve_interp(const char *sysroot, const char *interp_path,
     /* Strategy 3: use interp_path as-is */
     strncpy(out, interp_path, out_sz - 1);
     out[out_sz - 1] = '\0';
+}
+
+int elf_parse_shebang(const char *script, char *line, size_t line_sz,
+                      const char **interp, const char **interp_arg) {
+    if (interp) *interp = NULL;
+    if (interp_arg) *interp_arg = NULL;
+    if (!script || !line || line_sz < 3)
+        return -ENOEXEC;
+
+    int fd = open(script, O_RDONLY);
+    if (fd < 0)
+        return -ENOENT;
+    ssize_t n = read(fd, line, line_sz - 1);
+    close(fd);
+    if (n < 2 || line[0] != '#' || line[1] != '!')
+        return -ENOEXEC;
+    line[n] = '\0';
+
+    /* End of the shebang line (the rest of the file is the script). */
+    char *eol = strchr(line + 2, '\n');
+    if (eol) *eol = '\0';
+
+    /* Interpreter path: skip leading whitespace. */
+    char *start = line + 2;
+    while (*start == ' ' || *start == '\t')
+        start++;
+    if (*start == '\0')
+        return -ENOEXEC;
+
+    /* At most one optional argument, whitespace-trimmed. Trimming goes
+     * through a non-const pointer: the out-params are const, but the
+     * buffer they point into is the caller's writable <line>. */
+    const char *arg = NULL;
+    char *space = start;
+    while (*space && *space != ' ' && *space != '\t')
+        space++;
+    if (*space) {
+        *space = '\0';
+        char *a = space + 1;
+        while (*a == ' ' || *a == '\t')
+            a++;
+        if (*a) {
+            /* Trim trailing whitespace (incl. CR from CRLF lines). */
+            char *end = a + strlen(a) - 1;
+            while (end > a &&
+                   (*end == ' ' || *end == '\t' || *end == '\r'))
+                *end-- = '\0';
+            arg = a;
+        }
+    }
+
+    if (interp) *interp = start;
+    if (interp_arg) *interp_arg = arg;
+    return 0;
 }

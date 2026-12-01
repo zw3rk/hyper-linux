@@ -34,6 +34,7 @@
 #include "futex.h"
 #include "thread.h"
 #include "fd_object.h"
+#include "flock_ns.h"
 #include "trace.h"
 #include "vfs.h"
 #include "device.h"
@@ -72,6 +73,145 @@ int hl_verbose = 0;
  * --fork-child argv so posix_spawn children inherit it — the child argv is
  * assembled in fork_ipc.c, not hl.c. */
 int hl_watchdog_timeout_sec = 0;
+int hl_umask_dir = 0;
+int hl_umask_file = 0;
+
+/* ---------- Guest identity mapping (see syscall_internal.h) ---------- */
+/* Modeled on Linux user namespaces: a current guest uid/gid plus
+ * uid_map-style host<->guest range entries.  Defaults match the
+ * identity upstream hl always presented (1000/1000, no entries). */
+#define HL_ID_MAP_MAX 16
+
+static int      id_have_user = 0;
+static uint32_t id_guest_uid = 1000, id_guest_gid = 1000;
+static uid_t    id_host_uid;   /* invoking user, captured at first set() */
+static gid_t    id_host_gid;
+static hl_id_map_t id_uid_maps[HL_ID_MAP_MAX];
+static int     id_nuid_maps;
+static hl_id_map_t id_gid_maps[HL_ID_MAP_MAX];
+static int     id_ngid_maps;
+
+void hl_id_set(uint32_t uid, uint32_t gid) {
+    if (!id_have_user) {
+        id_host_uid = (uid_t)getuid();
+        id_host_gid = (gid_t)getgid();
+    }
+    id_guest_uid = uid;
+    id_guest_gid = gid;
+    id_have_user = 1;
+}
+int hl_id_user_set(void) { return id_have_user; }
+int hl_id_mapped(void) {
+    return id_have_user || id_nuid_maps > 0 || id_ngid_maps > 0;
+}
+uint32_t hl_id_guest_uid(void) { return id_guest_uid; }
+uint32_t hl_id_guest_gid(void) { return id_guest_gid; }
+
+int hl_id_map_uid_add(uint32_t host_start, uint32_t guest_start,
+                      uint32_t host_count, uint32_t guest_count) {
+    if (host_count == 0 || guest_count == 0 ||
+        id_nuid_maps >= HL_ID_MAP_MAX)
+        return -1;
+    if (host_start + host_count < host_start ||
+        guest_start + guest_count < guest_start)
+        return -1;   /* range overflow */
+    hl_id_map_t *m = &id_uid_maps[id_nuid_maps++];
+    m->host_start = host_start;
+    m->guest_start = guest_start;
+    m->host_count = host_count;
+    m->guest_count = guest_count;
+    return 0;
+}
+int hl_id_map_gid_add(uint32_t host_start, uint32_t guest_start,
+                      uint32_t host_count, uint32_t guest_count) {
+    if (host_count == 0 || guest_count == 0 ||
+        id_ngid_maps >= HL_ID_MAP_MAX)
+        return -1;
+    if (host_start + host_count < host_start ||
+        guest_start + guest_count < guest_start)
+        return -1;   /* range overflow */
+    hl_id_map_t *m = &id_gid_maps[id_ngid_maps++];
+    m->host_start = host_start;
+    m->guest_start = guest_start;
+    m->host_count = host_count;
+    m->guest_count = guest_count;
+    return 0;
+}
+
+/* Bidirectional range lookup: explicit entries first (first match
+ * wins, cf. the kernel's uid_map), then the implicit self entry the
+ * --user gives, then pass-through.  (uid_t)-1, the chown
+ * "keep owner" sentinel, always passes through.
+ *
+ * Entries are asymmetric: each side has its own width.  In the wider
+ * direction each value maps to its positional partner; in the reverse
+ * (narrower) direction everything collapses to the range start,
+ * exactly like a real uid_map where the mapped-in range has one entry. */
+static uint32_t id_translate(const hl_id_map_t *maps, int n, uint32_t v,
+                             int from_host, int is_gid) {
+    if (v == UINT32_MAX)
+        return v;
+    for (int i = 0; i < n; i++) {
+        uint32_t in_start = from_host ? maps[i].host_start
+                                      : maps[i].guest_start;
+        uint32_t out_start = from_host ? maps[i].guest_start
+                                       : maps[i].host_start;
+        uint32_t in_count = from_host ? maps[i].host_count
+                                      : maps[i].guest_count;
+        uint32_t out_count = from_host ? maps[i].guest_count
+                                       : maps[i].host_count;
+        if (v < in_start)
+            continue;
+        uint32_t off = v - in_start;
+        if (off >= in_count)
+            continue;
+        if (off >= out_count)
+            off = out_count - 1;   /* reverse: collapse to range start */
+        return out_start + off;
+    }
+    if (id_have_user) {
+        /* The --user self entry covers both axes: the invoking host
+         * uid<->guest uid and host gid<->guest gid. */
+        uint32_t host_v = is_gid ? (uint32_t)id_host_gid
+                                 : (uint32_t)id_host_uid;
+        uint32_t guest_v = is_gid ? id_guest_gid : id_guest_uid;
+        if (from_host) {
+            if (v == host_v)
+                return guest_v;
+        } else if (v == guest_v) {
+            return host_v;
+        }
+    }
+    return v;
+}
+
+uint32_t hl_id_host_to_guest_uid(uid_t host_uid) {
+    return id_translate(id_uid_maps, id_nuid_maps, (uint32_t)host_uid, 1, 0);
+}
+uint32_t hl_id_host_to_guest_gid(gid_t host_gid) {
+    return id_translate(id_gid_maps, id_ngid_maps, (uint32_t)host_gid, 1, 1);
+}
+uint32_t hl_id_guest_to_host_uid(uint32_t guest_uid) {
+    return id_translate(id_uid_maps, id_nuid_maps, guest_uid, 0, 0);
+}
+uint32_t hl_id_guest_to_host_gid(uint32_t guest_gid) {
+    return id_translate(id_gid_maps, id_ngid_maps, guest_gid, 0, 1);
+}
+
+int hl_id_uid_map_count(void) { return id_nuid_maps; }
+int hl_id_uid_map_get(int i, hl_id_map_t *out) {
+    if (i < 0 || i >= id_nuid_maps)
+        return -1;
+    *out = id_uid_maps[i];
+    return 0;
+}
+int hl_id_gid_map_count(void) { return id_ngid_maps; }
+int hl_id_gid_map_get(int i, hl_id_map_t *out) {
+    if (i < 0 || i >= id_ngid_maps)
+        return -1;
+    *out = id_gid_maps[i];
+    return 0;
+}
 
 /* ---------- FD table ---------- */
 fd_entry_t fd_table[FD_TABLE_SIZE];
@@ -208,7 +348,7 @@ int fd_alloc_at(int fd, int type, int host_fd) {
      * violation: cleanup functions acquire sfd_lock/inotify_lock. */
     int old_type = FD_CLOSED;
     int old_host_fd = -1;
-    DIR *old_dir = NULL;
+    hl_dir_stream_t *old_dir = NULL;
     void *old_epoll = NULL;
 
     pthread_mutex_lock(&fd_lock);
@@ -217,10 +357,13 @@ int fd_alloc_at(int fd, int type, int host_fd) {
         old_host_fd = fd_table[fd].host_fd;
         if (fd_table[fd].dir) {
             if (old_type == FD_DIR)
-                old_dir = (DIR *)fd_table[fd].dir;
+                old_dir = fd_table[fd].dir;
             else if (old_type == FD_EPOLL || old_type == FD_VIRTUAL_DIR)
                 old_epoll = fd_table[fd].dir;   /* plain free() below */
         }
+        /* The slot is overwritten: retire any flock(2)-namespace lock
+         * it held (fd_lock held; non-blocking only — see flock_ns.h). */
+        hl_flock_fd_released(fd);
     }
     hl_descriptor_t *old_desc = fd_table[fd].desc;
     hl_open_file_t *old_of = fd_table[fd].of;
@@ -240,7 +383,7 @@ int fd_alloc_at(int fd, int type, int host_fd) {
     if (old_desc) {
         hl_descriptor_release(old_desc);
     } else if (old_type != FD_CLOSED) {
-        if (old_dir)   closedir(old_dir);
+        if (old_dir)   hl_dir_stream_release(old_dir);
         if (old_epoll) free(old_epoll);
         if (old_of) hl_open_file_release(old_of);
         switch (old_type) {
@@ -266,6 +409,10 @@ int fd_alloc_at(int fd, int type, int host_fd) {
  * with a new host_fd/dir, and then our stale writes would corrupt
  * the new entry. */
 void fd_mark_closed_unlocked(int fd) {
+    /* fd_lock held by contract (see syscall_internal.h).  Retire any
+     * flock(2)-namespace lock this slot held (non-blocking only —
+     * see flock_ns.h). */
+    hl_flock_fd_released(fd);
     fd_table[fd].type = FD_CLOSED;
     fd_table[fd].host_fd = -1;
     fd_table[fd].dir = NULL;
@@ -295,6 +442,9 @@ int fd_snapshot_and_close(int fd, fd_entry_t *out) {
     *out = fd_table[fd];
     if (out->desc)
         atomic_store(&out->desc->removed, true);
+    /* Slot is being closed: retire any flock(2)-namespace lock it
+     * held (fd_lock held; non-blocking only — see flock_ns.h). */
+    hl_flock_fd_released(fd);
     /* Detach from table; caller owns snapshot (desc/of/dir/host_fd). */
     fd_table[fd].type = FD_CLOSED;
     fd_table[fd].host_fd = -1;
@@ -388,6 +538,7 @@ int64_t linux_errno(void) {
     case ESTALE:       return -LINUX_ESTALE;       /* mac 70 → linux 116 */
     /* Additional macOS-specific errno values that diverge from Linux */
     case ENOMSG:       return -LINUX_ENOMSG;       /* mac 91 → linux 42 */
+    case ENOATTR:      return -LINUX_ENODATA;      /* mac 93 → linux 61 */
     case EILSEQ:       return -LINUX_EILSEQ;       /* mac 92 → linux 84 */
     case EHOSTDOWN:    return -LINUX_EHOSTDOWN;    /* mac 64 → linux 112 */
     case EMULTIHOP:    return -LINUX_EMULTIHOP;    /* mac 95 → linux 72 */
@@ -484,6 +635,33 @@ int linux_to_mac_status_flags(int linux_flags) {
     if (linux_flags & LINUX_O_APPEND)    mac_flags |= O_APPEND;
     if (linux_flags & 0x2000)            mac_flags |= O_ASYNC;  /* LINUX_O_ASYNC */
     return mac_flags;
+}
+
+/* Translate Linux fcntl lock types (struct flock.l_type) to macOS.
+ * The constants diverge: Linux (asm-generic/fcntl.h) has F_RDLCK=0,
+ * F_WRLCK=1, F_UNLCK=2, while macOS (<sys/fcntl.h>) has F_RDLCK=1,
+ * F_UNLCK=2, F_WRLCK=3.  A raw pass-through makes every F_RDLCK
+ * request EINVAL on macOS (1 means F_RDLCK there) and silently
+ * downgrades F_WRLCK to a shared lock (1 means shared there).
+ * Translate by name instead.  Return -1 for an unknown value. */
+int linux_to_mac_flock_type(int linux_type) {
+    switch (linux_type) {
+    case LINUX_F_RDLCK: return F_RDLCK;
+    case LINUX_F_WRLCK: return F_WRLCK;
+    case LINUX_F_UNLCK: return F_UNLCK;
+    default:            return -1;
+    }
+}
+
+/* Reverse of linux_to_mac_flock_type.  Used for F_GETLK write-back.
+ * Return -1 for an unknown value. */
+int mac_to_linux_flock_type(int mac_type) {
+    switch (mac_type) {
+    case F_RDLCK: return LINUX_F_RDLCK;
+    case F_WRLCK: return LINUX_F_WRLCK;
+    case F_UNLCK: return LINUX_F_UNLCK;
+    default:      return -1;
+    }
 }
 
 /* ---------- Gap-finding allocator for mmap ---------- */
@@ -1528,9 +1706,11 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
     /* ---- Identity and info syscalls ---- */
     case SYS_getuid:
     case SYS_geteuid:
+        result = (int64_t)hl_id_guest_uid();
+        break;
     case SYS_getgid:
     case SYS_getegid:
-        result = 1000;
+        result = (int64_t)hl_id_guest_gid();
         break;
     case SYS_gettimeofday:
         result = sys_gettimeofday(g, x0, x1);
@@ -1679,7 +1859,7 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
         result = sys_sched_getaffinity(g, (int)x0, x1, x2);
         break;
     case SYS_getpgid:
-        result = proc_get_pid();
+        result = proc_getpgid((int)x0);
         break;
     case SYS_getgroups:
         result = sys_getgroups(g, (int)x0, x1);
@@ -1972,10 +2152,10 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
         break;
     }
     case SYS_setpgid:
-        result = 0;  /* Stub: process groups not meaningful */
+        result = proc_setpgid((int)x0, (int)x1);
         break;
     case SYS_setsid:
-        result = proc_get_pid();
+        result = proc_setsid();
         break;
 
     /* ---- Quick-win syscalls ---- */
@@ -1983,12 +2163,15 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
         result = sys_truncate(g, x0, (int64_t)x1);
         break;
     case SYS_flock: {
-        /* Passthrough to macOS flock(). Linux and macOS flock operations
-         * use the same constants: LOCK_SH=1, LOCK_EX=2, LOCK_UN=8,
-         * LOCK_NB=4 — so no flag translation is needed. */
-        int host_fd = fd_to_host((int)x0);
-        if (host_fd < 0) { result = -LINUX_EBADF; break; }
-        result = flock(host_fd, (int)x1) < 0 ? linux_errno() : 0;
+        /* Emulate Linux's separate flock(2) namespace. The operations
+         * are NOT the same constants (Linux LOCK_SH=1, LOCK_EX=2,
+         * LOCK_UN=8 vs macOS F_RDLCK=1, F_WRLCK=3, F_UNLCK=2), and
+         * macOS additionally merges flock(2) and fcntl locks into one
+         * vnode list while Linux keeps two namespaces.  flock_ns.c
+         * handles both: it translates the op and takes the kernel lock
+         * on a hidden sidecar inode so flock(2) and fcntl F_*LK
+         * locks stay independent. */
+        result = hl_flock_set((int)x0, (int)x1);
         break;
     }
     case SYS_setuid:
@@ -2000,8 +2183,9 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
         result = 0;  /* Stub: pretend success */
         break;
     case SYS_getresuid: {
-        /* Write {ruid,euid,suid} = {1000,1000,1000} to guest pointers */
-        uint32_t uid = 1000;
+        /* Write {ruid,euid,suid} = the guest identity (all three the
+         * same; setuid/setresuid are no-op stubs above). */
+        uint32_t uid = hl_id_guest_uid();
         if ((x0 && guest_write(g, x0, &uid, 4) < 0) ||
             (x1 && guest_write(g, x1, &uid, 4) < 0) ||
             (x2 && guest_write(g, x2, &uid, 4) < 0)) {
@@ -2012,7 +2196,7 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
         break;
     }
     case SYS_getresgid: {
-        uint32_t gid = 1000;
+        uint32_t gid = hl_id_guest_gid();
         if ((x0 && guest_write(g, x0, &gid, 4) < 0) ||
             (x1 && guest_write(g, x1, &gid, 4) < 0) ||
             (x2 && guest_write(g, x2, &gid, 4) < 0)) {
@@ -2379,15 +2563,9 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
         /* Write result back to X0 */
         hv_vcpu_set_reg(vcpu, HV_REG_X0, (uint64_t)result);
 
-        /* Signal the shim to flush TLB if page tables were modified.
-         * X8 is the syscall number register — Linux ABI marks it as
-         * clobbered, so reusing it for TLBI signalling is safe. */
-        if (g->need_tlbi) {
-            hv_vcpu_set_reg(vcpu, HV_REG_X8, 1);
-            g->need_tlbi = 0;
-        } else {
-            hv_vcpu_set_reg(vcpu, HV_REG_X8, 0);
-        }
+        /* Signal the shim without clobbering guest registers. */
+        hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_TPIDR_EL1, g->need_tlbi ? 1 : 0);
+        g->need_tlbi = 0;
     }
 
     return should_exit;

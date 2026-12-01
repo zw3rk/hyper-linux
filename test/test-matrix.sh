@@ -387,6 +387,7 @@ run_unit_tests() {
 
     printf "\n${BLUE}── Process tests ──${RESET}\n"
     test_check "$runner" "test-fork"          "PASS"            "$bindir/test-fork"
+    test_check "$runner" "test-process-group" "PASS"           "$bindir/test-process-group"
     test_check "$runner" "test-exec"          "exec-works"      "$bindir/test-exec" "$bindir/echo-test" exec-works
     test_check "$runner" "test-fork-exec"     "PASS"            "$bindir/test-fork-exec" "$bindir/echo-test"
     test_check "$runner" "test-cloexec"       "PASS"            "$bindir/test-cloexec"

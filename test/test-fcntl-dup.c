@@ -31,11 +31,13 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <errno.h>
 #include <stdint.h>
 #include <poll.h>
 #include <sys/eventfd.h>
+#include <sys/file.h>
 
 int main(void) {
     int passes = 0, fails = 0;
@@ -115,6 +117,107 @@ int main(void) {
     }
     close(p[0]);
     close(p[1]);
+
+    TEST("duplicates made before flock share the lock description");
+    {
+        char path[] = "/tmp/hl-flock-predup-XXXXXX";
+        int a = mkstemp(path);
+        int b = a >= 0 ? dup(a) : -1;
+        int other = b >= 0 ? open(path, O_RDWR) : -1;
+        if (a < 0 || b < 0 || other < 0) {
+            FAILF("setup: %s", strerror(errno));
+        } else if (flock(a, LOCK_EX) != 0 ||
+                   flock(b, LOCK_EX | LOCK_NB) != 0) {
+            FAILF("locking a duplicate: %s", strerror(errno));
+        } else {
+            close(a);
+            a = -1;
+            errno = 0;
+            if (flock(other, LOCK_EX | LOCK_NB) < 0 &&
+                (errno == EAGAIN || errno == EWOULDBLOCK) &&
+                flock(b, LOCK_UN) == 0 &&
+                flock(other, LOCK_EX | LOCK_NB) == 0)
+                PASS();
+            else
+                FAIL("duplicate did not share the original lock");
+        }
+        if (a >= 0) close(a);
+        if (b >= 0) close(b);
+        if (other >= 0) close(other);
+        unlink(path);
+    }
+
+    TEST("F_DUPFD and dup3 share flock before locking");
+    {
+        char path[] = "/tmp/hl-flock-predup3-XXXXXX";
+        int a = mkstemp(path);
+        int b = a >= 0 ? fcntl(a, F_DUPFD, 100) : -1;
+        int c = b >= 0 ? dup3(a, b + 1, O_CLOEXEC) : -1;
+        if (a < 0 || b < 0 || c < 0) {
+            FAILF("setup: %s", strerror(errno));
+        } else {
+            close(a);
+            a = -1;
+            if (flock(b, LOCK_EX) != 0 ||
+                flock(c, LOCK_EX | LOCK_NB) != 0 ||
+                flock(c, LOCK_UN) != 0)
+                FAILF("shared flock: %s", strerror(errno));
+            else
+                PASS();
+        }
+        if (a >= 0) close(a);
+        if (b >= 0) close(b);
+        if (c >= 0) close(c);
+        unlink(path);
+    }
+
+    TEST("closing a duplicate retains the flock until the last close");
+    {
+        char path[] = "/tmp/hl-flock-dup-XXXXXX";
+        int a = mkstemp(path);
+        int b = -1, other = -1;
+        if (a >= 0 && flock(a, LOCK_EX) == 0)
+            b = dup(a);
+        if (b >= 0)
+            other = open(path, O_RDWR);
+        if (a < 0 || b < 0 || other < 0) {
+            FAILF("setup: %s", strerror(errno));
+        } else {
+            close(a);
+            a = -1;
+            errno = 0;
+            if (flock(other, LOCK_EX | LOCK_NB) < 0 &&
+                (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                close(b);
+                b = -1;
+                if (flock(other, LOCK_EX | LOCK_NB) == 0) PASS();
+                else FAILF("lock after last close: %s", strerror(errno));
+            } else {
+                FAIL("lock was released while a duplicate remained");
+            }
+        }
+        if (a >= 0) close(a);
+        if (b >= 0) close(b);
+        if (other >= 0) close(other);
+        unlink(path);
+    }
+
+    TEST("flock rejects unknown operation flags");
+    {
+        char path[] = "/tmp/hl-flock-flags-XXXXXX";
+        int fd = mkstemp(path);
+        if (fd < 0)
+            FAILF("setup: %s", strerror(errno));
+        else {
+            errno = 0;
+            if (flock(fd, LOCK_EX | 0x10000) < 0 && errno == EINVAL)
+                PASS();
+            else
+                FAILF("unknown flag accepted: %s", strerror(errno));
+            close(fd);
+        }
+        unlink(path);
+    }
 
     /* (3) dup3 over a live eventfd must retire the eventfd's state. */
     TEST("an eventfd reusing a dup3'd-over number starts fresh");

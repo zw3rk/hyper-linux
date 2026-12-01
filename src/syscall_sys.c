@@ -84,20 +84,25 @@ int64_t sys_getcwd(guest_t *g, uint64_t buf_gva, uint64_t size) {
 int64_t sys_sched_getaffinity(guest_t *g, int pid, uint64_t size,
                               uint64_t mask_gva) {
     (void)pid;
-    /* Return a 1-CPU affinity mask for simplicity.
-     * sched_setaffinity is not implemented; all threads see CPU 0. */
-    if (size < 8) return -LINUX_EINVAL;
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    uint64_t ncpu = online > 0 ? (uint64_t)online : 1;
+    uint64_t words = (ncpu + 63) / 64;
+    uint64_t mask_size = words * sizeof(uint64_t);
+    if (size < mask_size) return -LINUX_EINVAL;
 
-    uint64_t mask = 1;  /* CPU 0 only */
-    if (guest_write(g, mask_gva, &mask, 8) < 0)
-        return -LINUX_EFAULT;
+    for (uint64_t i = 0; i < words; i++) {
+        unsigned int bits = (i == words - 1 && ncpu % 64) ? ncpu % 64 : 64;
+        uint64_t mask = UINT64_MAX >> (64 - bits);
+        if (guest_write(g, mask_gva + i * sizeof(mask), &mask, sizeof(mask)) < 0)
+            return -LINUX_EFAULT;
+    }
 
-    /* Linux zeroes remaining bytes past the 8-byte mask.
+    /* Zero remaining bytes past the mask.
      * Use guest_write in chunks for bounds safety. */
-    if (size > 8) {
+    if (size > mask_size) {
         uint8_t zeros[256] = {0};
-        uint64_t off = 8;
-        uint64_t rem = size - 8;
+        uint64_t off = mask_size;
+        uint64_t rem = size - mask_size;
         while (rem > 0) {
             size_t chunk = (rem > sizeof(zeros)) ? sizeof(zeros) : (size_t)rem;
             if (guest_write(g, mask_gva + off, zeros, chunk) < 0)
@@ -107,10 +112,19 @@ int64_t sys_sched_getaffinity(guest_t *g, int pid, uint64_t size,
         }
     }
 
-    return 8;  /* Returns size of written mask */
+    return mask_size;
 }
 
 int64_t sys_getgroups(guest_t *g, int size, uint64_t list_gva) {
+    if (hl_id_mapped()) {
+        /* Mapped identity: the guest has exactly one (primary) group. */
+        uint32_t lg = hl_id_guest_gid();
+        if (size == 0) return 1;
+        if (size < 1) return -LINUX_EINVAL;
+        if (guest_write(g, list_gva, &lg, 4) < 0)
+            return -LINUX_EFAULT;
+        return 1;
+    }
     gid_t groups[64];
     int ngroups = getgroups(64, groups);
     if (ngroups < 0) return linux_errno();
